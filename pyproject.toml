@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pyloxone-api"
-version = "0.4.2"
+version = "0.5.0"
 description = "Low-level async client for the Loxone Miniserver WebSocket API"
 readme = "README.md"
 license = "AGPL-3.0-only"
@@ -34,6 +34,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/JoDehli/pyloxone-api"
+Documentation = "https://github.com/JoDehli/pyloxone-api/tree/main/docs"
 Repository = "https://github.com/JoDehli/pyloxone-api"
 "Bug Tracker" = "https://github.com/JoDehli/pyloxone-api/issues"
 
@@ -47,6 +48,9 @@ exclude = [
     "UEBERGABE-AENDERUNGEN.md",
     "1700_Structure-File.txt",
     "CommunicatingWithMiniserver.txt",
+    "skills",
+    "uv.lock",
+    "CLAUDE.md",
 ]
 
 [tool.hatch.build.targets.wheel]

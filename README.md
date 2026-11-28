@@ -34,7 +34,7 @@ connection = LoxoneConnection(host, username, password, port=8080)
 
 A token lets the library log in without the password. To keep it across
 restarts, pass a `token_store` object that saves and loads the token. The
-library never writes files itself. See [Saving the token](docs/TOKEN-STORE.md)
+library never writes files itself. See [Saving the token](https://github.com/JoDehli/pyloxone-api/blob/main/docs/TOKEN-STORE.md)
 for the protocol, the stored format and a JSON-file example.
 
 ```python
@@ -67,9 +67,9 @@ API-compatible with it.
 
 ## Documentation
 
-- [Callbacks](docs/CALLBACKS.md): what the library calls back into, when, and what happens on errors.
-- [Saving the token](docs/TOKEN-STORE.md): keep the login token between restarts with `token_store`.
-- [Live web view](dev_tools/README.md): a developer tool that shows a Miniserver's structure and live values in the browser.
+- [Callbacks](https://github.com/JoDehli/pyloxone-api/blob/main/docs/CALLBACKS.md): what the library calls back into, when, and what happens on errors.
+- [Saving the token](https://github.com/JoDehli/pyloxone-api/blob/main/docs/TOKEN-STORE.md): keep the login token between restarts with `token_store`.
+- [Live web view](https://github.com/JoDehli/pyloxone-api/blob/main/dev_tools/README.md): a developer tool that shows a Miniserver's structure and live values in the browser.
 
 ## Development
 
@@ -93,4 +93,4 @@ Build the sdist and wheel into `dist/`:
 
 ## License
 
-AGPL-3.0-only, see [LICENSE](LICENSE).
+AGPL-3.0-only, see [LICENSE](https://github.com/JoDehli/pyloxone-api/blob/main/LICENSE).
