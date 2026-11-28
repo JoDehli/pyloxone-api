@@ -15,6 +15,7 @@ import logging
 import ssl
 import time
 import urllib
+import uuid
 from base64 import b64decode, b64encode
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -45,9 +46,13 @@ from .const import (AES_KEY_SIZE, CMD_AUTH_WITH_TOKEN, CMD_CHECK_TOKEN, CMD_ENAB
                     RECONNECT_DELAY, RECONNECT_TRIES, SALT_BYTES,
                     SALT_MAX_AGE_SECONDS, SALT_MAX_USE_COUNT,
                     SECURED_COMMAND_TIMEOUT, TIMEOUT,
-                    TOKEN_PERMISSION, TOKEN_REFRESH_MAX_FAILURES,
+                    DEFAULT_CLIENT_INFO, TOKEN_PERMISSION, TOKEN_PERMISSION_APP,
+                    TOKEN_PERMISSION_WEB, TOKEN_REFRESH_MAX_FAILURES,
                     WEBSOCKET_CLOSE_TIMEOUT, WEBSOCKET_READ_TIMEOUT)
-from .token_store import TokenStore, make_binding, token_from_store
+from .remote_connect import (REMOTE_CONNECT_HOST, remote_connect_serial,
+                             resolve_remote_address)
+from .token_store import (TokenStore, client_uuid_from_store, is_loxone_uuid,
+                          make_binding, token_from_store)
 from .exceptions import (LoxoneAuthEscalatedError,
                          LoxoneNoEventSlotsError, LoxoneRemoteAccessDeniedError,
                          LoxoneConnectionClosedOk, LoxoneConnectionError,
@@ -224,14 +229,36 @@ def _strip_padding(plain: bytes) -> bytes:
     return plain
 
 
+# Close codes that are retried, with the meaning from the spec. Used only to
+# make the "connection lost" log line readable.
+CLOSE_CODE_REASONS: dict[int, str] = {
+    4004: "a user was changed on the Miniserver",
+    4005: "the connected user was changed (by themselves or another user)",
+    4007: "the Miniserver is performing an update",
+    4008: "the Miniserver has no free event slot",
+}
+
+
+def _close_code(exc: websockets.exceptions.ConnectionClosed) -> int | None:
+    rcvd = getattr(exc, "rcvd", None)
+    return getattr(rcvd, "code", None)
+
+
+def _close_reason(exc: websockets.exceptions.ConnectionClosed) -> str | None:
+    """Return the spec meaning of the close code, or ``None`` if unknown."""
+    code = _close_code(exc)
+    if code in FATAL_CLOSE_CODES:
+        return FATAL_CLOSE_CODES[code]
+    return CLOSE_CODE_REASONS.get(code)
+
+
 def _raise_if_fatal_close(exc: websockets.exceptions.ConnectionClosed) -> None:
     """Raise ``LoxoneUnauthorisedError`` for a close code in ``FATAL_CLOSE_CODES``.
 
     The ``run()`` supervisor does not retry that error; the integration
     reports the authentication failure instead of reconnecting forever.
     """
-    rcvd = getattr(exc, "rcvd", None)
-    code = getattr(rcvd, "code", None)
+    code = _close_code(exc)
     if code in FATAL_CLOSE_CODES:
         raise LoxoneUnauthorisedError(
             f"Miniserver closed the connection: {FATAL_CLOSE_CODES[code]} "
@@ -356,6 +383,9 @@ class LoxoneBaseConnection:
         token_change_callback: Optional[Callable[..., Any]] = None,
         token_store: Optional[TokenStore] = None,
         forward_daytimer_weather: bool = False,
+        client_uuid: Optional[str] = None,
+        client_info: str = DEFAULT_CLIENT_INFO,
+        token_permission: int = TOKEN_PERMISSION,
     ):
         # Validate input parameters
         if not host or not isinstance(host, str):
@@ -376,6 +406,21 @@ class LoxoneBaseConnection:
             raise ValueError("verify_ssl must be a boolean")
         if not isinstance(forward_daytimer_weather, bool):
             raise ValueError("forward_daytimer_weather must be a boolean")
+        if client_uuid is not None and not is_loxone_uuid(client_uuid):
+            raise ValueError(
+                "client_uuid must have the form 8-4-4-16 hex digits, "
+                "e.g. 098802e1-02b4-603c-ffffeee000d80cfd"
+            )
+        if not isinstance(client_info, str) or not client_info:
+            raise ValueError("client_info must be a non-empty string")
+        if isinstance(token_permission, bool) or token_permission not in (
+            TOKEN_PERMISSION_WEB,
+            TOKEN_PERMISSION_APP,
+        ):
+            raise ValueError(
+                f"token_permission must be {TOKEN_PERMISSION_WEB} (web) or "
+                f"{TOKEN_PERMISSION_APP} (app), got {token_permission!r}"
+            )
 
         self.host = host
         self.username = username
@@ -399,6 +444,8 @@ class LoxoneBaseConnection:
         # (``async def executor(target, *args)`` → awaitable).
         # ``None`` (the default) means call the function inline.
         self.executor: Optional[Callable[..., Any]] = executor
+        # Verifying TLS context for wss://, built once off the event loop.
+        self._default_ssl_context: ssl.SSLContext | None = None
         self.connection: LoxoneClientConnection | None = None
         self._pending_task = []
         # Background tasks that should be tracked across the
@@ -434,7 +481,7 @@ class LoxoneBaseConnection:
         # through this marker.
         self._last_frame_time: float = time.monotonic()
 
-        # Set when the Miniserver rejects our credentials (401 / 4003)
+        # Set when the Miniserver rejects our credentials (401 / 423)
         # and the raising exception never left the fire-and-forget
         # event task. The recv loop and the keepalive loop re-raise it
         # so it reaches the ``run()`` supervisor.
@@ -486,6 +533,17 @@ class LoxoneBaseConnection:
         else:
             self.url = f"{netloc}{parsed.path}"
 
+        # Remote Connect (spec V17.0): ``connect.loxonecloud.com/{serial}``
+        # (or the deprecated ``dns.loxonecloud.com/{serial}``). The relay
+        # address is resolved on every ``open()``; the URL kept here is
+        # the stable identity (token binding). HTTPS/WSS only.
+        self.remote_serial: Optional[str] = remote_connect_serial(host)
+        if self.remote_serial is not None:
+            if local_only:
+                raise ValueError("local_only cannot be combined with a Remote Connect host")
+            self.scheme = "https"
+            self.url = f"{REMOTE_CONNECT_HOST}/{self.remote_serial}"
+
         # Generate random 16 byte AES initialisation vector (iv)
         try:
             self._iv: bytes = get_random_bytes(IV_BYTES)
@@ -507,7 +565,7 @@ class LoxoneBaseConnection:
         # Set by ``open(connect_websocket=False)``: the HTTP bootstrap
         # (apiKey / LoxAPP3 / publicKey / session key) is done, but the
         # websocket is left for ``start_listening()`` to open right
-        # before the key exchange. Issue #527: the Miniserver closes a
+        # before the key exchange. JoDehli/PyLoxone#527: the Miniserver closes a
         # websocket that is not authenticated within a few seconds.
         self._websocket_deferred: bool = False
 
@@ -557,6 +615,17 @@ class LoxoneBaseConnection:
         )
         if token is None and token_store is not None:
             self._token = self._load_from_token_store()
+
+        # Identifies this client in the Miniserver's token list (spec:
+        # derived from the device identity, or generated and stored). It
+        # is saved with the token, so a restart keeps it.
+        self.client_info = client_info
+        self.token_permission = token_permission
+        self.client_uuid: str = (
+            client_uuid
+            or self._stored_client_uuid(token)
+            or self._new_client_uuid()
+        )
 
         self._key: str = ""
         self._user_salt: str = ""
@@ -614,6 +683,22 @@ class LoxoneBaseConnection:
         ssl_context.verify_mode = ssl.CERT_NONE
         return ssl_context
 
+    async def _verified_ssl_context(self) -> ssl.SSLContext:
+        """Default (verifying) TLS context, created once off the event loop.
+
+        ``ssl.create_default_context`` reads the system CA store from disk.
+        Without an ``ssl`` argument websockets creates one on every connect
+        inside the event loop, which Home Assistant reports as a blocking
+        call (``load_default_certs``).
+        """
+        if self._default_ssl_context is None:
+            if self.executor is not None:
+                context = await self.executor(ssl.create_default_context)
+            else:
+                context = await asyncio.to_thread(ssl.create_default_context)
+            self._default_ssl_context = context
+        return self._default_ssl_context
+
     def _build_websocket_options(self) -> dict:
         """Build the kwargs dict for ``wslib.connect(...)``.
 
@@ -665,6 +750,7 @@ class LoxoneBaseConnection:
                 "valid_until": self._token.valid_until,
                 "hash_alg": self._token.hash_alg,
                 "unsecure_password": self._token.unsecure_password,
+                "client_uuid": self.client_uuid,
             }
         except AttributeError as e:
             _LOGGER.error(f"Token attributes missing: {e}")
@@ -715,30 +801,24 @@ class LoxoneBaseConnection:
         Salt rotation
         -------------
 
-        ``self._salt`` (a 16-byte hex string) is the **server-side
-        pre-shared salt** sent to the Miniserver with every
-        encrypted command so the Miniserver can derive the same
-        session key. ``_new_salt_needed()`` decides when to
-        rotate:
+        ``self._salt`` (a 16-byte hex string) is sent with every
+        encrypted command. The spec advises a new salt after every
+        sent command (replay protection), so ``_new_salt_needed()``
+        returns ``True`` once the current salt was used
+        (``SALT_MAX_USE_COUNT`` = 1; ``SALT_MAX_AGE_SECONDS`` stays as
+        an upper bound). The first command after ``open()`` uses
+        ``salt/{salt}/{command}``, every later one
+        ``nextSalt/{old}/{new}/{command}``. The trailing NUL byte
+        (``\\x00``) after ``{command}`` is undocumented but required
+        by the Miniserver's command parser.
 
-          - ``SALT_MAX_USE_COUNT`` — rotate after this many uses
-            of the current salt.
-          - ``SALT_MAX_AGE_SECONDS`` — rotate after this many
-            seconds since ``_generate_salt`` last ran.
-
-        When a rotation is due, the new salt is sent to the
-        Miniserver via a ``nextSalt/{old}/{new}/{command}``
-        command (the old salt is included so the Miniserver can
-        validate the rotation). The trailing NUL byte
-        (``\\x00``) after ``{command}`` is undocumented but
-        required by the Miniserver's command parser.
-
-        The decision and the generation run under
-        ``self._salt_lock`` (see ``__init__``) because the send
-        path is concurrent: the queue consumer spawns one task per
-        message and ``open()`` / token refresh call this method
-        directly. The lock is released before the AES work and the
-        websocket send, so it never covers I/O.
+        The decision, the AES work and the send run under
+        ``self._salt_lock`` (see ``__init__``): the send path is
+        concurrent (the queue consumer spawns one task per message,
+        ``open()`` / token refresh call this method directly), and
+        the Miniserver accepts a rotation only when ``old`` is its
+        current salt, so the wire order must follow the rotation
+        order. The new salt is kept only after a successful send.
 
         Hash algorithm fallback
         -----------------------
@@ -788,29 +868,41 @@ class LoxoneBaseConnection:
         # decision and the AES work happen in between.
         connection = self.connection
         if encrypted:
-            # Salt state (``_salt`` / ``_salt_used_count``) is shared
-            # across every concurrent send task, so decide + generate
-            # atomically. Without the lock a second sender could decide
-            # while a rotation is in flight and build its command with
-            # a salt the Miniserver has not (or already) switched to.
-            # Only the decision lives inside the lock: the AES work and
-            # the websocket send below stay outside, so the critical
-            # section never waits on I/O and the send pipeline keeps
-            # its fire-and-forget throughput.
+            # The salt changes after every command (spec), and the
+            # Miniserver accepts ``nextSalt/{prev}/{next}`` only when
+            # ``prev`` is its current salt. Senders run as concurrent
+            # tasks, so the decision, the AES work and the send all run
+            # under the lock: otherwise two rotations could reach the
+            # wire in the wrong order and break the chain. The new salt
+            # is kept only after the send succeeded, so a command that
+            # never left does not move our salt past the Miniserver's.
             async with self._salt_lock:
                 if self._new_salt_needed():
-                    old_salt = self._salt
-                    self._generate_salt()
+                    new_salt = get_random_bytes(SALT_BYTES).hex()
                     # The miniserver needs the text terminated with a zero byte,
                     # though this is not documented
-                    command_string = f"nextSalt/{old_salt}/{self._salt}/{command}\x00"
+                    command_string = f"nextSalt/{self._salt}/{new_salt}/{command}\x00"
                 else:
+                    new_salt = None
                     command_string = f"salt/{self._salt}/{command}\x00"
-            padded_bytes = Padding.pad(bytes(command_string, "utf-8"), 16)
-            aes_cipher = AES.new(self._aes_key, AES.MODE_CBC, self._iv)
-            cipher = b64encode(aes_cipher.encrypt(padded_bytes))
-            enc_cipher = urllib.parse.quote(cipher.decode())
-            command = f"jdev/sys/enc/{enc_cipher}"
+                await self._send_on(connection, self._encrypt_command(command_string))
+                if new_salt is not None:
+                    self._set_salt(new_salt)
+                    # Announced with this command, so already used once:
+                    # the next command rotates again.
+                    self._salt_used_count = 1
+            return
+        await self._send_on(connection, command)
+
+    def _encrypt_command(self, command_string: str) -> str:
+        """``jdev/sys/enc/{cipher}`` for ``command_string`` (AES-CBC, session key)."""
+        padded_bytes = Padding.pad(bytes(command_string, "utf-8"), 16)
+        aes_cipher = AES.new(self._aes_key, AES.MODE_CBC, self._iv)
+        cipher = b64encode(aes_cipher.encrypt(padded_bytes))
+        return f"jdev/sys/enc/{urllib.parse.quote(cipher.decode())}"
+
+    @staticmethod
+    async def _send_on(connection, command: str) -> None:
         try:
             # Send a plain str (not a list): websockets fragments the
             # payload when given a list, which the Loxone protocol does
@@ -840,12 +932,15 @@ class LoxoneBaseConnection:
         # The miniserver seems to terminate the text with a zero byte
         return _strip_padding(decrypted).rstrip(b"\x00")
 
+    def _set_salt(self, salt: str) -> None:
+        self._salt = salt
+        self._salt_time_stamp = time_elapsed_in_seconds()
+        self._salt_used_count = 0
+
     def _generate_salt(self) -> None:
         try:
             _LOGGER.debug("Generating a new salt")
-            self._salt = get_random_bytes(SALT_BYTES).hex()
-            self._salt_time_stamp = time_elapsed_in_seconds()
-            self._salt_used_count = 0
+            self._set_salt(get_random_bytes(SALT_BYTES).hex())
         except Exception as e:
             _LOGGER.error(f"Failed to generate salt: {e}")
             raise RuntimeError(f"Salt generation failed: {e}") from e
@@ -934,6 +1029,40 @@ class LoxoneBaseConnection:
             finally:
                 if self._key_update_event is key_updated_event:
                     self._key_update_event = None
+
+    def _stored_client_uuid(self, token: Optional[dict]) -> Optional[str]:
+        """The client uuid from ``token=`` or the token store, if any."""
+        if token is not None:
+            value = token.get("client_uuid") if isinstance(token, dict) else None
+            return value if is_loxone_uuid(value) else None
+        if self._token_store is None:
+            return None
+        try:
+            return client_uuid_from_store(
+                self._token_store.load(), self._token_binding
+            )
+        except Exception as e:
+            _LOGGER.warning("token_store.load failed while reading client_uuid: %s", e)
+            return None
+
+    @staticmethod
+    def _new_client_uuid() -> str:
+        """A random uuid in the form the Miniserver expects (8-4-4-16)."""
+        h = uuid.uuid4().hex
+        return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:]}"
+
+    def _token_request_command(self, credential_hash: str) -> str:
+        """``getjwt`` (``gettoken`` before 10.2) with this client's parameters."""
+        cmd = (
+            CMD_REQUEST_TOKEN
+            if self.miniserver_version < [10, 2]
+            else CMD_REQUEST_TOKEN_JSON_WEB
+        )
+        return (
+            f"{cmd}/{credential_hash}/{self._encoded_username}/"
+            f"{self.token_permission}/{self.client_uuid}/"
+            f"{percent_encode_credential(self.client_info)}"
+        )
 
     def _load_from_token_store(self) -> LoxoneToken:
         """Read the stored token; any problem means "no token"."""
@@ -1316,7 +1445,7 @@ class LoxoneConnection(LoxoneBaseConnection):
             # Bootstrap already done by ``open(connect_websocket=False)``;
             # only the websocket is missing. Connecting it here, directly
             # before the key exchange below, keeps the unauthenticated
-            # window short (issue #527).
+            # window short (JoDehli/PyLoxone#527).
             _LOGGER.debug("Opening the deferred websocket connection.")
             await self._connect_websocket()
         elif self.connection is None:
@@ -1375,7 +1504,7 @@ class LoxoneConnection(LoxoneBaseConnection):
                         )
                         self._note_connection_lost(reason)
                         raise LoxoneConnectionError(reason)
-                    # A hard auth rejection (401/4003) recorded on the
+                    # A hard auth rejection (401/423) recorded on the
                     # fire-and-forget event task is escalated here as
                     # well — the Miniserver answers a rejected token
                     # with silence, so without this check we would wait
@@ -1620,8 +1749,10 @@ class LoxoneConnection(LoxoneBaseConnection):
                     # for the reconnect-and-self-heal path, not a hard
                     # failure. Log at WARNING and surface as
                     # LoxoneConnectionError so the supervisor reloads.
+                    reason = _close_reason(e)
                     self._note_connection_lost(
                         f"websocket closed with error: {e}"
+                        + (f" ({reason})" if reason else "")
                     )
                     raise LoxoneConnectionError
                 except websockets.exceptions.ConnectionClosed as e:
@@ -1833,7 +1964,7 @@ class LoxoneConnection(LoxoneBaseConnection):
 
         This helper centralises the policy:
 
-        - Code in :data:`LLRSP_UNAUTHORISED_CODES` (401, 4003) →
+        - Code in :data:`LLRSP_UNAUTHORISED_CODES` (401, 423) →
           raise :class:`LoxoneUnauthorisedError`. The supervisor
           propagates this as a hard auth failure.
         - Any other non-200 code → log at WARNING and return; the
@@ -2167,7 +2298,7 @@ class LoxoneConnection(LoxoneBaseConnection):
                 self._last_frame_time = time.monotonic()
 
                 # An auth handler may have recorded a hard credential
-                # rejection (401 / 4003) on the fire-and-forget event
+                # rejection (401 / 423) on the fire-and-forget event
                 # task, where it could not be propagated. Surface it
                 # here so it reaches the ``run()`` supervisor instead
                 # of being logged away inside ``_websocket_event``.
@@ -2457,7 +2588,7 @@ class LoxoneConnection(LoxoneBaseConnection):
         this when there is a delay between bootstrap and listening
         (e.g. Home Assistant setting up its platforms): the Miniserver
         closes a websocket that is not authenticated within a few
-        seconds (issue #527).
+        seconds (JoDehli/PyLoxone#527).
         """
 
         if self._closed:
@@ -2465,6 +2596,12 @@ class LoxoneConnection(LoxoneBaseConnection):
 
         connector = None
         try:
+            if self.remote_serial is not None:
+                # The relay can change between connections: ask again.
+                address = await resolve_remote_address(
+                    self.remote_serial, session, timeout=self.timeout or 10
+                )
+                self._apply_url(address.scheme, address.url)
             connector = LoxoneAsyncHttpClient(
                 url=self.url,
                 username=self.username,
@@ -2647,7 +2784,7 @@ class LoxoneConnection(LoxoneBaseConnection):
 
         The caller must send the key exchange right after this
         returns; the Miniserver closes a websocket that is not
-        authenticated within a few seconds (issue #527).
+        authenticated within a few seconds (JoDehli/PyLoxone#527).
         """
         # generate first salt
         try:
@@ -2662,7 +2799,10 @@ class LoxoneConnection(LoxoneBaseConnection):
 
             try:
                 websocket_options = self._build_websocket_options()
-                if ssl_context := self._websocket_ssl_context():
+                ssl_context = self._websocket_ssl_context()
+                if ssl_context is None and self.scheme == "https":
+                    ssl_context = await self._verified_ssl_context()
+                if ssl_context is not None:
                     websocket_options["ssl"] = ssl_context
 
                 connection = await asyncio.wait_for(
@@ -3180,10 +3320,7 @@ class LoxoneConnection(LoxoneBaseConnection):
                             raise RuntimeError("Failed to hash credentials")
 
                         # Request new Token
-                        if self.miniserver_version < [10, 2]:
-                            command = f"{CMD_REQUEST_TOKEN}/{new_hash}/{self._encoded_username}/{TOKEN_PERMISSION}/edfc5f9a-df3f-4cad-9dddcdc42c732b82/pyloxone_api"
-                        else:
-                            command = f"{CMD_REQUEST_TOKEN_JSON_WEB}/{new_hash}/{self._encoded_username}/{TOKEN_PERMISSION}/edfc5f9a-df3f-4cad-9dddcdc42c732b82/pyloxone_api"
+                        command = self._token_request_command(new_hash)
                         await self._message_queue.put(MessageForQueue(command, True))
 
                 except LoxoneUnauthorisedError:

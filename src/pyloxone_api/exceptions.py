@@ -27,8 +27,7 @@ class LoxoneConnectionError(Exception):
 class LoxoneNoEventSlotsError(LoxoneConnectionError):
     """The Miniserver reports ``hasEventSlots: false`` (no free event slot).
 
-    Retryable, but with the long wait used for close codes 4007 and 4008:
-    reconnecting at once cannot succeed until a slot is free.
+    Retryable with the normal backoff of ``run()``, like close code 4008.
     """
 
 
@@ -37,6 +36,32 @@ class LoxoneRemoteAccessDeniedError(LoxoneException):
 
     Final: ``run()`` does not retry it.
     """
+
+
+class LoxoneRemoteConnectError(LoxoneConnectionError):
+    """Remote Connect could not tell where the Miniserver is (yet).
+
+    Retryable: a relay hiccup, a Miniserver restart or a lost tunnel
+    resolve themselves. ``code`` is the status of the Remote Connect
+    service, if there was one.
+    """
+
+    def __init__(self, message: str = "", *, code: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class LoxoneRemoteConnectDeniedError(LoxoneException):
+    """Remote Connect refused to give out the Miniserver's address.
+
+    Final: ``run()`` does not retry it. Loxone answers 403 / 418 e.g. when
+    remote access is only permitted for the Loxone App and Loxone Config,
+    409 for an unsecure password, 400 for an invalid serial number.
+    """
+
+    def __init__(self, message: str = "", *, code: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class LoxoneHTTPStatusError(LoxoneException):

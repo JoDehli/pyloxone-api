@@ -465,7 +465,7 @@ class TestOpenStoresWebsocket:
 class TestDeferredWebsocket:
     """``open(connect_websocket=False)`` bootstraps over HTTP only;
     the next ``start_listening()`` opens the websocket right before
-    the key exchange (issue #527: the Miniserver closes a websocket
+    the key exchange (JoDehli/PyLoxone#527: the Miniserver closes a websocket
     that is not authenticated within a few seconds).
     """
 
@@ -1750,7 +1750,7 @@ class TestCheckAuthResponse:
     Before: each of the five auth handlers logged the error and
     returned. Wrong-password restarts would silently keep
     retrying. After: a single helper inspects the code, raises
-    :class:`LoxoneUnauthorisedError` for 401/4003, logs at
+    :class:`LoxoneUnauthorisedError` for 401/423, logs at
     WARNING for other non-200 codes, and is a no-op for 200.
     """
 
@@ -1786,16 +1786,16 @@ class TestCheckAuthResponse:
         with pytest.raises(LoxoneUnauthorisedError):
             conn._check_auth_response(self._msg(401), "gettoken")
 
-    def test_4003_raises_unauthorised(self, conn):
-        """Legacy Miniserver firmware returns 4003 for
-        unauthorised (instead of the modern 401).
+    def test_423_raises_unauthorised(self, conn):
+        """423 means the user is disabled (spec, Error-Codes).
+        4003 is a close code and is covered in test_spec_codes.py.
         """
         from pyloxone_api.exceptions import (
             LoxoneUnauthorisedError,
         )
 
         with pytest.raises(LoxoneUnauthorisedError):
-            conn._check_auth_response(self._msg(4003), "getkey2")
+            conn._check_auth_response(self._msg(423), "getkey2")
 
     def test_other_non_ok_logs_at_warning(self, conn):
         """Codes outside the unauthorised set (e.g. 500) are
@@ -2696,7 +2696,7 @@ class TestReceiveWatchdog:
 
 
 class TestAuthEscalation:
-    """401/4003 must reach the ``run()`` supervisor (P2/P3).
+    """401/423 must reach the ``run()`` supervisor (P2/P3).
 
     Before: ``_check_auth_response`` raised inside the auth handlers,
     where the enclosing ``except Exception`` logged it away — and the
@@ -2997,8 +2997,10 @@ class TestSaltRotationLock:
         assert not conn._salt_lock.locked(), "lock must be released again"
 
     @pytest.mark.asyncio
-    async def test_lock_released_before_aes_and_send(self, conn, monkeypatch):
-        """The critical section must stop before AES and websocket I/O."""
+    async def test_lock_held_through_aes_and_send(self, conn, monkeypatch):
+        """The salt changes after every command, so the AES work and the
+        send run under the lock: the wire order must follow the salt chain
+        (see test_salt_per_command.py)."""
         observed: dict[str, bool] = {}
 
         conn.connection = self._RecordingWebsocket(
@@ -3033,8 +3035,8 @@ class TestSaltRotationLock:
         await conn._send_text_command("jdev/sys/hello", encrypted=True)
 
         assert observed["decision_locked"] is True
-        assert observed["aes_locked"] is False, "AES must run outside the lock"
-        assert observed["send_locked"] is False, "send must run outside the lock"
+        assert observed["aes_locked"] is True, "AES must run under the lock"
+        assert observed["send_locked"] is True, "send must run under the lock"
 
     @pytest.mark.asyncio
     async def test_plain_commands_bypass_the_salt_state(self, conn):

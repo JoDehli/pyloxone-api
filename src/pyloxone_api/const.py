@@ -40,19 +40,24 @@ AES_KEY_SIZE: Final = 32
 
 SALT_BYTES: Final = 16
 SALT_MAX_AGE_SECONDS: Final = 60 * 60
-SALT_MAX_USE_COUNT: Final = 100
+# The spec advises a new salt after every sent command (replay protection):
+# a salt is used once, the next command carries ``nextSalt``.
+SALT_MAX_USE_COUNT: Final = 1
 # Seconds a secure command may wait for its getvisusalt reply. Older
 # commands are dropped instead of being sent late (e.g. a gate opening
 # minutes after the user gave up).
 SECURED_COMMAND_TIMEOUT: Final = 30
 
 
-# TOKEN_PERMISSION can be 2 for a 'short' lifespan token (days), or 4 for
-# a longer lifespan (weeks). We ask for shorter token here. Renewing it
-# is relatively easy, and the lifespan ensures that the tokens don't
-# stick around for too long in the miniserver's memory if we have
-# frequent restarts.
-TOKEN_PERMISSION: Final = 2  # 2=web, 4=app
+# Token permission (spec, "List of permission bit-flags"): 2 = web, a short
+# lived token for the web interface; 4 = app, a long lived token (weeks).
+# A long-running client is an app, so 4 is the default. 2 remains available
+# through ``LoxoneConnection(token_permission=2)``.
+TOKEN_PERMISSION_WEB: Final = 2
+TOKEN_PERMISSION_APP: Final = 4
+TOKEN_PERMISSION: Final = TOKEN_PERMISSION_APP
+# Text shown for the token in the Miniserver's token list ({info} of getjwt).
+DEFAULT_CLIENT_INFO: Final = "pyloxone_api"
 
 TOKEN_REFRESH_RETRY_COUNT: Final = 5
 TOKEN_REFRESH_MAX_FAILURES: Final = 10  # consecutive failures before raising
@@ -88,12 +93,12 @@ CMD_ENCRYPT_CMD: Final = "jdev/sys/enc/"
 CMD_ENABLE_UPDATES: Final = "jdev/sps/enablebinstatusupdate"
 CMD_GET_VISUAL_PASSWD: Final = "jdev/sys/getvisusalt/"
 
-# LL envelope codes that mean "credentials rejected". The
-# Miniserver returns 401 for the standard username/password
-# auth path and 4003 (legacy) for older Miniservers / firmware
-# variants. Any other non-200 code is logged at WARNING and the
-# auth flow continues — those are usually transient.
-LLRSP_UNAUTHORISED_CODES: Final = frozenset({401, 4003})
+# LL envelope codes that mean "credentials rejected" (spec, Error-Codes):
+# 401 = invalid user name or password, 423 = the user is disabled. Any
+# other non-200 code is logged at WARNING and the auth flow continues.
+# 4003 (blocked user) is a websocket close code, not an LL code; it is
+# handled by ``FATAL_CLOSE_CODES`` in ``connection.py``.
+LLRSP_UNAUTHORISED_CODES: Final = frozenset({401, 423})
 
 DEFAULT_TOKEN_PERSIST_NAME: Final = "lox_token.cfg"
 LOX_CONFIG: Final = "loxconfig"
