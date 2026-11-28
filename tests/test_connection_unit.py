@@ -465,7 +465,7 @@ class TestOpenStoresWebsocket:
 class TestDeferredWebsocket:
     """``open(connect_websocket=False)`` bootstraps over HTTP only;
     the next ``start_listening()`` opens the websocket right before
-    the key exchange (issue #527: the Miniserver closes a websocket
+    the key exchange (JoDehli/PyLoxone#527: the Miniserver closes a websocket
     that is not authenticated within a few seconds).
     """
 

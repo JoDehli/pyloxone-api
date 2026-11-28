@@ -565,7 +565,7 @@ class LoxoneBaseConnection:
         # Set by ``open(connect_websocket=False)``: the HTTP bootstrap
         # (apiKey / LoxAPP3 / publicKey / session key) is done, but the
         # websocket is left for ``start_listening()`` to open right
-        # before the key exchange. Issue #527: the Miniserver closes a
+        # before the key exchange. JoDehli/PyLoxone#527: the Miniserver closes a
         # websocket that is not authenticated within a few seconds.
         self._websocket_deferred: bool = False
 
@@ -1445,7 +1445,7 @@ class LoxoneConnection(LoxoneBaseConnection):
             # Bootstrap already done by ``open(connect_websocket=False)``;
             # only the websocket is missing. Connecting it here, directly
             # before the key exchange below, keeps the unauthenticated
-            # window short (issue #527).
+            # window short (JoDehli/PyLoxone#527).
             _LOGGER.debug("Opening the deferred websocket connection.")
             await self._connect_websocket()
         elif self.connection is None:
@@ -2588,7 +2588,7 @@ class LoxoneConnection(LoxoneBaseConnection):
         this when there is a delay between bootstrap and listening
         (e.g. Home Assistant setting up its platforms): the Miniserver
         closes a websocket that is not authenticated within a few
-        seconds (issue #527).
+        seconds (JoDehli/PyLoxone#527).
         """
 
         if self._closed:
@@ -2784,7 +2784,7 @@ class LoxoneConnection(LoxoneBaseConnection):
 
         The caller must send the key exchange right after this
         returns; the Miniserver closes a websocket that is not
-        authenticated within a few seconds (issue #527).
+        authenticated within a few seconds (JoDehli/PyLoxone#527).
         """
         # generate first salt
         try:
