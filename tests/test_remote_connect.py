@@ -79,14 +79,24 @@ def test_remote_connect_serial(host, expected):
             },
             RemoteAddress("https", "1-2-3-4.504F94A23DB1.dyndns.loxonecloud.com:443"),
         ),
-        (
-            {"cmd": "getip", "Code": 200, "IP": "1.2.3.4:8080"},
-            RemoteAddress("http", "1.2.3.4:8080"),
-        ),
     ],
 )
 def test_getip_success(body, expected):
     assert parse_getip_response(200, json.dumps(body)) == expected
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # Plain IP without the TLS address: no fallback to unencrypted HTTP.
+        {"cmd": "getip", "Code": 200, "IP": "1.2.3.4:8080"},
+        # Remote Connect is HTTPS/WSS only.
+        {"url": "http://relay-7.example.loxonecloud.com:8080/"},
+    ],
+)
+def test_getip_never_falls_back_to_plain_http(body):
+    with pytest.raises(LoxoneRemoteConnectError):
+        parse_getip_response(200, json.dumps(body))
 
 
 def test_getip_denied_for_third_party_apps():

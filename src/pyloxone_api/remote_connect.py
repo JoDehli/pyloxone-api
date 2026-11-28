@@ -89,9 +89,12 @@ def _address_from_url(value: str) -> RemoteAddress:
     if not parsed.hostname:
         msg = f"Remote Connect returned an unusable address: {value!r}"
         raise LoxoneRemoteConnectError(msg)
-    scheme = "https" if parsed.scheme in ("https", "wss", "") else "http"
+    # Remote Connect is HTTPS/WSS only; an unencrypted address is refused.
+    if parsed.scheme not in ("https", "wss", ""):
+        msg = f"Remote Connect returned a non-TLS address: {value!r}"
+        raise LoxoneRemoteConnectError(msg)
     path = parsed.path.rstrip("/")
-    return RemoteAddress(scheme, f"{parsed.netloc}{path}")
+    return RemoteAddress("https", f"{parsed.netloc}{path}")
 
 
 def _message(data: Any, fallback: str) -> str:
@@ -142,9 +145,8 @@ def parse_getip_response(
         if data.get("IPHTTPS"):
             host = _dyndns_host(str(data["IPHTTPS"]), serial, data.get("DataCenter"))
             return _address_from_url(f"https://{host}")
-        if data.get("IP"):
-            return _address_from_url(f"http://{data['IP']}")
-        msg = "Remote Connect returned no address"
+        # A plain ``IP`` alone is not used: it would mean unencrypted HTTP.
+        msg = "Remote Connect returned no TLS address"
         raise LoxoneRemoteConnectError(msg, code=code)
 
     if code in _FINAL_CODES:
