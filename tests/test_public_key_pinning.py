@@ -123,7 +123,27 @@ async def test_newly_learned_pin_is_saved_when_a_token_exists():
     assert store.saved and store.saved[-1]["public_key_pin"] == EXPECTED_PIN
 
 
-@pytest.mark.parametrize("bad", ["", "abc", "sha256:xyz", "sha1:" + "0" * 40, 5])
+@pytest.mark.asyncio
+async def test_newly_learned_pin_reaches_the_token_callback():
+    """An app that only passes token_change_callback (no token_store) must
+    also get the pin, or it is lost at the next start."""
+    import datetime
+
+    from pyloxone_api.loxone_token import LOXONE_EPOCH
+
+    valid = (datetime.datetime.now() - LOXONE_EPOCH).total_seconds() + 100_000
+    seen = []
+    conn = _conn(
+        token={"token": "T", "valid_until": valid, "hash_alg": "SHA256"},
+        token_change_callback=seen.append,
+    )
+
+    await _bootstrap(conn)
+
+    assert seen and seen[-1]["public_key_pin"] == EXPECTED_PIN
+
+
+@pytest.mark.parametrize("bad",["", "abc", "sha256:xyz", "sha1:" + "0" * 40, 5])
 def test_invalid_pin_is_rejected(bad):
     with pytest.raises(ValueError):
         _conn(public_key_pin=bad)
@@ -137,3 +157,25 @@ def test_pin_is_case_insensitive():
 def test_other_rsa_key_gives_other_pin():
     other = RSA.generate(1024).publickey().export_key("DER")
     assert "sha256:" + hashlib.sha256(other).hexdigest() != EXPECTED_PIN
+
+
+@pytest.mark.asyncio
+async def test_run_does_not_retry_a_pin_mismatch(monkeypatch, caplog):
+    """A changed Miniserver key is final: no retry, a clear log line, state failed."""
+    conn = _conn()
+    calls = []
+
+    async def failing_start_listening(callback=None):
+        calls.append(1)
+        raise LoxonePublicKeyMismatchError("different key")
+
+    monkeypatch.setattr(conn, "start_listening", failing_start_listening)
+    states = []
+
+    with pytest.raises(LoxonePublicKeyMismatchError):
+        await conn.run(on_state=states.append)
+
+    assert len(calls) == 1
+    assert states[-1] == "failed"
+    assert "not retrying" in caplog.text
+    assert "unexpected error" not in caplog.text

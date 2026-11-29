@@ -1080,6 +1080,7 @@ class LoxoneBaseConnection:
             f"{self.token_permission}/{self.client_uuid}/"
             f"{percent_encode_credential(self.client_info)}"
         )
+
     def _stored_pin(self, token: Optional[dict]) -> Optional[str]:
         """The pin from ``token=`` or the token store, if any."""
         if token is not None:
@@ -1098,11 +1099,12 @@ class LoxoneBaseConnection:
         if self.public_key_pin is None:
             self.public_key_pin = pin
             _LOGGER.info("Pinned the Miniserver public key (%s)", pin)
-            # With a stored token the login uses authwithtoken and saves
-            # no new token, so save the pin now. Without one, it is saved
-            # with the token of this session's getjwt.
+            # With a stored token the login uses authwithtoken and sends no
+            # new token, so announce the pin now, to the token store and to
+            # token_change_callback alike. Without a token it goes out with
+            # the token of this session's getjwt.
             if self._token.token:
-                self._save_token_to_store(self.get_token_dict())
+                self._signal_token_changed()
             return
         if pin != self.public_key_pin:
             raise LoxonePublicKeyMismatchError(
@@ -3155,6 +3157,14 @@ class LoxoneConnection(LoxoneBaseConnection):
                     )
                     await self._signal_state(on_state, "failed")
                     self._note_connection_lost(f"auth escalated: {e}")
+                    raise
+                except LoxonePublicKeyMismatchError as e:
+                    # Expected and final: the key changed, retrying cannot help.
+                    _LOGGER.error(
+                        "Miniserver public key changed; not retrying: %s", e
+                    )
+                    await self._signal_state(on_state, "failed")
+                    self._note_connection_lost(f"public key mismatch: {e}")
                     raise
                 except self.RETRYABLE_SESSION_ERRORS as e:
                     self._note_connection_lost(

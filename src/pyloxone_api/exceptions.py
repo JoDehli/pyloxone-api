@@ -63,6 +63,7 @@ class LoxoneRemoteConnectDeniedError(LoxoneException):
         super().__init__(message)
         self.code = code
 
+
 class LoxonePublicKeyMismatchError(LoxoneException):
     """The Miniserver presented another public key than the pinned one.
 
