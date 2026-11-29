@@ -74,6 +74,10 @@ starts with no token and logs in with the password:
 - the `binding` matches the connection's host (with port), port and user,
 - more than 100 seconds of validity remain (`TOKEN_MIN_REMAINING_SECONDS`).
 
+With an empty password (see the README) a connection needs a usable token.
+If none is left, `LoxoneUnauthorisedError` is raised before a websocket is
+opened.
+
 A broken or foreign stored token is therefore not an error. It is just
 not used. A failing `load()` or `save()` is logged as a warning and does
 not stop the connection.

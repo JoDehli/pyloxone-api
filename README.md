@@ -53,6 +53,22 @@ for the protocol, the stored format and a JSON-file example.
 connection = LoxoneConnection(host, username, password, token_store=my_store)
 ```
 
+### Connecting with the token only
+
+Once a valid token is stored, the password is no longer needed. Pass an
+empty password together with the `token_store`:
+
+```python
+connection = LoxoneConnection(host, username, "", token_store=my_store)
+```
+
+The empty password is accepted only when a `token` or a `token_store` is
+given. Without a usable token the library cannot log in: it raises
+`LoxoneUnauthorisedError` before opening a websocket, so the caller can ask
+for the password again. Refreshing the token (`refreshjwt`) needs no
+password either, and every new token is handed to the token store together
+with the public key pin.
+
 ### Remote Connect
 
 To reach a Miniserver through Loxone Remote Connect, pass
