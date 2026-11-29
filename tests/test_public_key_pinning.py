@@ -10,9 +10,11 @@ from __future__ import annotations
 import hashlib
 
 import pytest
+from _fake_miniserver import FakeMiniserver
 from Crypto.PublicKey import RSA
 from test_connection_unit import _FakeHttpSession
 
+from pyloxone_api import connection as conn_mod
 from pyloxone_api.connection import LoxoneConnection
 from pyloxone_api.exceptions import (
     LoxoneConnectionError,
@@ -38,8 +40,23 @@ class _Store:
         self.saved.append(token)
 
 
+_CONNS: list[LoxoneConnection] = []
+
+
 def _conn(**kwargs) -> LoxoneConnection:
-    return LoxoneConnection("192.0.2.1", "user", "password", port=8080, **kwargs)
+    conn = LoxoneConnection("192.0.2.1", "user", "password", port=8080, **kwargs)
+    _CONNS.append(conn)
+    return conn
+
+
+@pytest.fixture(autouse=True)
+def _fake_websocket(monkeypatch):
+    """The HTTP bootstrap loads the structure file over a websocket session."""
+
+    async def fake_connect(*args, **kwargs):
+        return FakeMiniserver(_CONNS[-1])
+
+    monkeypatch.setattr(conn_mod.wslib, "connect", fake_connect)
 
 
 async def _bootstrap(conn: LoxoneConnection) -> None:
