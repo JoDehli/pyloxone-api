@@ -64,3 +64,7 @@ __all__ = [
     "UnauthorizedError",
     "__version__",
 ]
+
+from .send_observer import SendObservation, SendObserver
+
+__all__ += ["SendObservation", "SendObserver"]
