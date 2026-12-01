@@ -70,6 +70,7 @@ from .message import (BaseMessage, BinaryFile, Keepalive, LLResponse,
                       MessageHeader, MessageType, TextMessage,
                       check_and_decode_if_needed, parse_header, parse_message)
 from .websocket_protocol import LoxoneClientConnection
+from .send_observer import SendObserver
 
 _LOGGER = logging.getLogger(__name__)
 import warnings
@@ -351,6 +352,15 @@ def build_loxone_url(
 class MessageForQueue:
     command: str
     flag: bool
+    is_current: Callable[[], bool] | None = None
+    completion: asyncio.Future | None = None
+    deadline: float | None = None
+    invalidated: bool = False
+    attempted: bool = False
+    send_task: asyncio.Task | None = None
+    connection: Any = None
+    generation: int = 0
+    observation: Any = None
 
 
 @dataclass
@@ -685,6 +695,11 @@ class LoxoneBaseConnection:
         # decision, never across the AES work or the websocket send —
         # see the comment at the ``async with`` site.
         self._salt_lock: asyncio.Lock = asyncio.Lock()
+        # One send-only owner; receivers never acquire either lock.
+        self._send_lock: asyncio.Lock = asyncio.Lock()
+        self._send_broken = False
+        self._send_generation = 0
+        self._guarded_sends: dict[asyncio.Future, MessageForQueue] = {}
         self._visual_hash = None
         # Replace synchronous Queue with asyncio.Queue with bounded size
         self._message_queue: asyncio.Queue[MessageForQueue] = asyncio.Queue(
@@ -807,134 +822,71 @@ class LoxoneBaseConnection:
         self._save_token_to_store(None)
 
     async def _send_text_command(
-        self, command: str = "", encrypted: bool = False
-    ) -> TextMessage:
-        """Send a (text) command to the Miniserver, and return the response.
+        self, command: str = "", encrypted: bool = False,
+        *, _item: MessageForQueue | None = None, _observation=None,
+    ) -> None:
+        """Complete one serialized socket send, not a device acknowledgement.
 
-        If encrypted=True, the message will be encrypted, and will be sent using
-        Loxone's 'jdev/sys/enc' command. We do not handle 'jdev/sys/fenc'
-        full encryption, which encrypts the response as well.
-
-        Miniserver gen 2 uses TLS, so most commands do not need encrypting. But
-        some commands (to do with tokens) still seem to need it.
-
-        Crypto choices
-        --------------
-
-        For ``encrypted=True`` commands the plaintext is encrypted
-        with **AES-256-CBC** (``Crypto.Cipher.AES``) under two
-        per-installation keys generated in ``__init__``:
-
-          - ``self._aes_key``  — 32 random bytes (AES-256).
-          - ``self._iv``       — 16 random bytes (CBC IV).
-
-        Both are generated via ``Crypto.Random.get_random_bytes``.
-        **The IV is fixed for the lifetime of the connection** —
-        it is not re-derived per-message. Loxone's ``jdev/sys/enc``
-        protocol expects this fixed-IV behaviour; if a future
-        Loxone firmware release requires a per-message IV, this
-        is the single place to change.
-
-        Plaintext is PKCS#7-padded to 16 bytes (``Padding.pad``)
-        before encryption. The wire form is the base64-encoded
-        ciphertext URL-percent-encoded into the
-        ``jdev/sys/enc/{b64}`` command path.
-
-        Salt rotation
-        -------------
-
-        ``self._salt`` (a 16-byte hex string) is sent with every
-        encrypted command. The spec advises a new salt after every
-        sent command (replay protection), so ``_new_salt_needed()``
-        returns ``True`` once the current salt was used
-        (``SALT_MAX_USE_COUNT`` = 1; ``SALT_MAX_AGE_SECONDS`` stays as
-        an upper bound). The first command after ``open()`` uses
-        ``salt/{salt}/{command}``, every later one
-        ``nextSalt/{old}/{new}/{command}``. The trailing NUL byte
-        (``\\x00``) after ``{command}`` is undocumented but required
-        by the Miniserver's command parser.
-
-        The decision, the AES work and the send run under
-        ``self._salt_lock`` (see ``__init__``): the send path is
-        concurrent (the queue consumer spawns one task per message,
-        ``open()`` / token refresh call this method directly), and
-        the Miniserver accepts a rotation only when ``old`` is its
-        current salt, so the wire order must follow the rotation
-        order. The new salt is kept only after a successful send.
-
-        Hash algorithm fallback
-        -----------------------
-
-        Both token-auth HMACs (``_hash_token`` /
-        ``_hash_credentials``) and secured-command HMACs
-        (``_secured_command_text``) branch on
-        ``hash_alg in {"SHA1", "SHA256"}``. SHA1 is the
-        historical default; the Loxone ``hashAlg`` field in the
-        key/salt response selects. Unknown algorithms log at
-        ERROR and abort the operation — the connection layer
-        does not silently fall back to a weaker hash.
-
-        Secured commands additionally depend on the
-        ``self._visual_hash`` field populated by the
-        ``getvisusalt`` handler (see :class:`SecuredCommand`
-        for the queue plumbing).
-
+        Lock order is send then salt for every sender, including direct auth.
+        Guard/deadline/epoch checks follow every acquisition and actual crypto.
+        A proven zero-send failure restores salt bookkeeping; wire uncertainty
+        retires this epoch without replay. Upstream0.6.1 salt rotation is
+        committed only after successful socket completion.
         """
-        # Lazy %-args: this runs for every outgoing command, so the command
-        # string must not be built unless DEBUG is enabled (G004 bans the
-        # f-string variant).
         if encrypted:
-            # Encrypted commands carry secrets (raw token for killtoken,
-            # credential / token hashes, secured-command HMACs): log only
-            # the command path, never the plaintext.
-            _LOGGER.debug(
-                "Send encrypted command: %s", _command_path_for_log(command)
-            )
+            _LOGGER.debug("Send encrypted command: %s", _command_path_for_log(command))
         else:
             _LOGGER.debug("Send text command: %s", command)
-        # Issue #514: during a normal token expiry the Miniserver closes the
-        # websocket (1000) and sends fail until the supervisor reconnects.
-        # Raising ``LoxoneConnectionClosedOk`` here lets the supervisor's
-        # DEBUG-level handler run the normal reconnect path instead of
-        # spamming ERROR logs at every command attempt.
-        #
-        # Checked *before* the salt decision on purpose: rotating for a
-        # command that provably cannot be sent would advance the local salt
-        # past the Miniserver's for nothing. (A reconnect recovers anyway —
-        # ``open()`` calls ``_generate_salt()`` — but there is no reason to
-        # desync while the socket is still up, nor to pay for the AES work.)
-        if not self.connection or not self.is_connected:
-            raise LoxoneConnectionClosedOk("Cannot send command - connection is not open")
-        # Snapshot the reference: ``close()`` runs in another task and nulls
-        # ``self.connection``, which is now further away because the salt
-        # decision and the AES work happen in between.
         connection = self.connection
-        if encrypted:
-            # The salt changes after every command (spec), and the
-            # Miniserver accepts ``nextSalt/{prev}/{next}`` only when
-            # ``prev`` is its current salt. Senders run as concurrent
-            # tasks, so the decision, the AES work and the send all run
-            # under the lock: otherwise two rotations could reach the
-            # wire in the wrong order and break the chain. The new salt
-            # is kept only after the send succeeded, so a command that
-            # never left does not move our salt past the Miniserver's.
-            async with self._salt_lock:
-                if self._new_salt_needed():
-                    new_salt = get_random_bytes(SALT_BYTES).hex()
-                    # The miniserver needs the text terminated with a zero byte,
-                    # though this is not documented
-                    command_string = f"nextSalt/{self._salt}/{new_salt}/{command}\x00"
-                else:
-                    new_salt = None
-                    command_string = f"salt/{self._salt}/{command}\x00"
-                await self._send_on(connection, self._encrypt_command(command_string))
-                if new_salt is not None:
-                    self._set_salt(new_salt)
-                    # Announced with this command, so already used once:
-                    # the next command rotates again.
-                    self._salt_used_count = 1
-            return
-        await self._send_on(connection, command)
+        generation = self._send_generation
+        observation = _item.observation if _item is not None else _observation
+        loop = asyncio.get_running_loop()
+        deadline = _item.deadline if _item is not None else loop.time() + 15.0
+        async with asyncio.timeout_at(deadline):
+            async with self._send_lock:
+                self._validate_send(_item, deadline, connection, generation)
+                before = (self._salt, self._salt_used_count, self._salt_time_stamp)
+                attempted = False
+                async def send_wire(wire):
+                    nonlocal attempted
+                    self._validate_send(_item, deadline, connection, generation)
+                    attempted = True
+                    if _item is not None:
+                        _item.attempted = True
+                    if observation is not None:
+                        observation.emit("send_attempt")
+                    await self._send_on(connection, wire)
+                    if loop.time() >= deadline:
+                        raise TimeoutError("Command send deadline expired")
+                    if generation != self._send_generation or connection is not self.connection:
+                        raise LoxoneConnectionError("Transport changed during send; delivery uncertain")
+                try:
+                    if encrypted:
+                        async with self._salt_lock:
+                            self._validate_send(_item, deadline, connection, generation)
+                            if self._new_salt_needed():
+                                new_salt = get_random_bytes(SALT_BYTES).hex()
+                                command_string = f"nextSalt/{self._salt}/{new_salt}/{command}\x00"
+                            else:
+                                new_salt = None
+                                command_string = f"salt/{self._salt}/{command}\x00"
+                            await send_wire(self._encrypt_command(command_string))
+                            if new_salt is not None:
+                                self._set_salt(new_salt)
+                                self._salt_used_count = 1
+                    else:
+                        await send_wire(command)
+                    if observation is not None:
+                        observation.emit("send_completed")
+                except BaseException as exc:
+                    if observation is not None:
+                        observation.failure(TimeoutError() if isinstance(exc, asyncio.CancelledError) and loop.time() >= deadline else exc)
+                    if not attempted:
+                        self._salt, self._salt_used_count, self._salt_time_stamp = before
+                    elif generation == self._send_generation:
+                        self._send_broken = True
+                        self._reconnect_event.set()
+                    raise
 
     def _encrypt_command(self, command_string: str) -> str:
         """``jdev/sys/enc/{cipher}`` for ``command_string`` (AES-CBC, session key)."""
@@ -957,6 +909,25 @@ class LoxoneBaseConnection:
         except Exception as e:
             _LOGGER.debug("Error while sending: %s", e)
             raise
+
+    def _validate_send(self, item, deadline, connection, generation) -> None:
+        if item is not None:
+            if item.invalidated or item.completion.done():
+                raise RuntimeError("Guarded command not sent: operation ended")
+            self._check_send_guard(item.is_current)
+            # Predicate code is arbitrary synchronous code. Recheck afterwards.
+            if (item.invalidated or item.completion.done() or self._closed
+                    or self._shutdown_event.is_set() or self._send_broken
+                    or item.connection is not self.connection
+                    or item.generation != self._send_generation):
+                raise RuntimeError("Guarded command not sent: admitted transport ended")
+        if asyncio.get_running_loop().time() >= deadline:
+            raise TimeoutError("Command send deadline expired")
+        if self._send_broken:
+            raise LoxoneConnectionError("Transport send is uncertain; fresh connection required")
+        if (connection is not self.connection or generation != self._send_generation
+                or not self.is_connected):
+            raise LoxoneConnectionClosedOk("Cannot send command - connection is not open")
 
     def _decrypt(self, command: str) -> bytes:
         """AES decrypt a command returned by the miniserver."""
@@ -1892,6 +1863,7 @@ class LoxoneConnection(LoxoneBaseConnection):
             raise
         finally:
             # Cancel pending tasks
+            self._pending_task = [task for task in self._pending_task if task is not asyncio.current_task()]
             for task in self._pending_task:
                 if task and not task.done():
                     task.cancel()
@@ -2162,9 +2134,10 @@ class LoxoneConnection(LoxoneBaseConnection):
         dropped = 0
         while True:
             try:
-                self._message_queue.get_nowait()
+                msg = self._message_queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
+            self._refuse_guarded(msg, reason)
             self._message_queue.task_done()
             dropped += 1
         dropped_secured = len(self._secured_queue)
@@ -2178,6 +2151,95 @@ class LoxoneConnection(LoxoneBaseConnection):
                 reason,
             )
         return dropped
+
+    def _refuse_guarded(self, msg: MessageForQueue, reason: str) -> None:
+        if msg.observation is not None:
+            msg.observation.emit("error" if msg.attempted else "refused")
+        if msg.completion is None:
+            return
+        msg.invalidated = True
+        if msg.attempted:
+            if msg.generation == self._send_generation:
+                self._send_broken = True
+                self._reconnect_event.set()
+            error = RuntimeError("Guarded send interrupted after wire attempt; delivery uncertain")
+        else:
+            error = RuntimeError(f"Guarded command not sent: {reason}")
+        if not msg.completion.done():
+            msg.completion.set_exception(error)
+        if (msg.send_task is not None and msg.send_task is not asyncio.current_task()
+                and not msg.send_task.done()):
+            msg.send_task.cancel()
+
+    def _retire_guarded_sends(self, reason: str) -> None:
+        for msg in list(self._guarded_sends.values()):
+            self._refuse_guarded(msg, reason)
+        # Remove only guarded queue entries; preserve ordinary shutdown drain.
+        # Process the original finite queue length without a transient zero
+        # unfinished count for ordinary work (which would wake Queue.join).
+        for _ in range(self._message_queue.qsize()):
+            msg = self._message_queue.get_nowait()
+            if msg.completion is None:
+                self._message_queue.put_nowait(msg)
+            else:
+                self._refuse_guarded(msg, reason)
+            self._message_queue.task_done()
+
+    @staticmethod
+    def _finish_queued_task(msg: MessageForQueue, task: asyncio.Task) -> None:
+        """Also settle cancellation before the coroutine's first instruction."""
+        if task.cancelled():
+            if not msg.completion.done():
+                msg.completion.cancel()
+        else:
+            exc = task.exception()
+            if not msg.completion.done():
+                msg.completion.set_exception(exc or RuntimeError("Guarded command not sent: task ended"))
+
+    @staticmethod
+    def _check_send_guard(guard: Callable[[], bool]) -> None:
+        """Only a synchronous, literal True authorises a guarded attempt."""
+        if not callable(guard) or inspect.iscoroutinefunction(guard):
+            if inspect.iscoroutine(guard):
+                guard.close()
+            raise RuntimeError("Guarded command not sent: invalid predicate")
+        try:
+            result = guard()
+        except Exception:
+            raise RuntimeError("Guarded command not sent: predicate failed") from None
+        if inspect.iscoroutine(result):
+            result.close()
+        if result is not True:
+            raise RuntimeError("Guarded command not sent: predicate is not True")
+
+    async def _send_queued_message(self, msg: MessageForQueue) -> None:
+        """Settle the exact queued operation, not queue accounting."""
+        try:
+            msg.send_task = asyncio.current_task()
+            if msg.completion is not None and msg.completion.done():
+                return
+            if msg.is_current is not None:
+                self._check_send_guard(msg.is_current)
+            if msg.completion is None:
+                if msg.observation is None:
+                    await self._send_text_command(msg.command, encrypted=msg.flag)
+                else:
+                    await self._send_text_command(msg.command, encrypted=msg.flag, _observation=msg.observation)
+            else:
+                await self._send_text_command(msg.command, encrypted=msg.flag, _item=msg)
+        except BaseException as exc:
+            if msg.observation is not None:
+                msg.observation.failure(exc)
+            if msg.completion is None:
+                raise
+            if not msg.completion.done():
+                if isinstance(exc, asyncio.CancelledError):
+                    msg.completion.cancel()
+                else:
+                    msg.completion.set_exception(exc)
+        else:
+            if msg.completion is not None and not msg.completion.done():
+                msg.completion.set_result(None)
 
     async def _process_message(self) -> NoReturn:
         """Process queued messages with graceful shutdown.
@@ -2210,8 +2272,8 @@ class LoxoneConnection(LoxoneBaseConnection):
                     msg = await self._message_queue.get()
                     # Yield so the consumer doesn't starve the
                     # loop right after a wake-up.
-                    await asyncio.sleep(0)
                     try:
+                        await asyncio.sleep(0)
                         # ``_spawn_task`` is a thin wrapper
                         # around ``asyncio.create_task`` that
                         # adds a done callback so unhandled
@@ -2219,17 +2281,28 @@ class LoxoneConnection(LoxoneBaseConnection):
                         # instead of being silently swallowed.
                         # The throughput characteristics are
                         # identical to a bare ``create_task``.
-                        self._spawn_task(
-                            self._send_text_command(
-                                msg.command, encrypted=msg.flag
-                            ),
-                            name="loxone.send-queued",
-                        )
+                        send_coro = self._send_queued_message(msg)
+                        try:
+                            send_task = self._spawn_task(send_coro, name="loxone.send-queued")
+                        except BaseException:
+                            send_coro.close()
+                            raise
+                        if msg.completion is not None:
+                            msg.send_task = send_task
+                            send_task.add_done_callback(
+                                lambda task, item=msg: self._finish_queued_task(item, task)
+                            )
                         # Yield so the spawned send task gets
                         # a chance to start before the next
                         # ``get()`` call.
                         await asyncio.sleep(0)
+                    except asyncio.CancelledError:
+                        if msg.completion is not None and msg.send_task is None:
+                            msg.completion.cancel()
+                        raise
                     except Exception as e:
+                        if msg.completion is not None and not msg.completion.done():
+                            msg.completion.set_exception(e)
                         _LOGGER.error(f"Error sending message: {e}")
                     finally:
                         # Mark task as done for queue.join()
@@ -2261,7 +2334,13 @@ class LoxoneConnection(LoxoneBaseConnection):
                     msg = self._message_queue.get_nowait()
                     remaining_count += 1
                     try:
-                        await self._send_text_command(msg.command, encrypted=msg.flag)
+                        if msg.completion is not None:
+                            self._refuse_guarded(msg, "consumer shutdown")
+                        else:
+                            if msg.observation is None:
+                                await self._send_text_command(msg.command, encrypted=msg.flag)
+                            else:
+                                await self._send_text_command(msg.command, encrypted=msg.flag, _observation=msg.observation)
                     except Exception as e:
                         _LOGGER.error(f"Error processing final message: {e}")
                     finally:
@@ -2990,21 +3069,59 @@ class LoxoneConnection(LoxoneBaseConnection):
                 "Timeout loading the structure file over the websocket"
             )
         finally:
+            # Retire before cancelling the consumer: its ordinary shutdown
+            # drain must not send on this temporary socket or wait on a handler
+            # that is itself awaiting the structure response.
+            self._retire_guarded_sends("temporary session ended")
+            self._send_generation += 1
+            self._send_broken = True
+            self._discard_queued_messages("temporary session ended")
             done_wait.cancel()
             if not listen.done():
                 listen.cancel()
-            await asyncio.gather(listen, done_wait, return_exceptions=True)
-            await self._end_session_quietly()
-            self._bootstrap_session = False
+            # Own the task drain and exact socket close as one operation, so
+            # caller cancellation cannot skip quiet cleanup at either await.
+            async def end_bootstrap_session() -> None:
+                try:
+                    await asyncio.gather(listen, done_wait, return_exceptions=True)
+                finally:
+                    await self._end_session_quietly()
+
+            cleanup = asyncio.create_task(
+                end_bootstrap_session(), name="loxone.bootstrap-cleanup"
+            )
+            cancelled = False
+            try:
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        # A later caller cancellation must not cancel the same
+                        # cleanup after it has detached the temporary socket.
+                        cancelled = True
+                # Consume the actual outcome: cancellation/error inside cleanup
+                # is not successful retirement and must never become a spin.
+                cleanup.result()
+                if cancelled:
+                    raise asyncio.CancelledError
+            finally:
+                self._bootstrap_session = False
 
     async def _end_session_quietly(self) -> None:
         """Stop the session tasks and close the websocket, keeping the
         instance reusable (unlike :meth:`close`)."""
-        tasks = [t for t in self._pending_task if t and not t.done()]
+        # Retire this socket's authority before cancellation or any close await.
+        # Queued ordinary bootstrap commands must not enter the later session.
+        self._retire_guarded_sends("temporary session ended")
+        self._send_generation += 1
+        self._send_broken = True
+        self._discard_queued_messages("temporary session ended")
+        current = asyncio.current_task()
+        tasks = [t for t in self._pending_task if t and t is not current and not t.done()]
         # Fire-and-forget handlers of this session (``_spawn_task``) can
         # still wait for a reply that will never come once the socket is
         # gone; they must not outlive it.
-        tasks += [t for t in self._tasks if not t.done()]
+        tasks += [t for t in self._tasks if t is not current and not t.done()]
         for task in tasks:
             task.cancel()
         if tasks:
@@ -3025,12 +3142,10 @@ class LoxoneConnection(LoxoneBaseConnection):
         returns; the Miniserver closes a websocket that is not
         authenticated within a few seconds (JoDehli/PyLoxone#527).
         """
-        # generate first salt
-        try:
-            self._generate_salt()
-        except Exception as e:
-            _LOGGER.error(f"Failed to generate initial salt: {e}")
-            raise
+        self._retire_guarded_sends("connection replacement")
+        self._send_generation += 1
+        generation = self._send_generation
+        self._send_broken = True
 
         # Establish websocket connection
         try:
@@ -3081,7 +3196,18 @@ class LoxoneConnection(LoxoneBaseConnection):
             # refreshjwt before the login (with an expired token after a
             # long outage).
             self._authenticated_event.clear()
-            self.connection = connection
+            try:
+                async with asyncio.timeout(15.0):
+                    async with self._send_lock:
+                        if generation != self._send_generation or self._shutdown_event.is_set() or self._closed:
+                            raise LoxoneConnectionClosedOk("Connection setup was retired")
+                        self._generate_salt()
+                        self.connection = connection
+                        self._send_broken = False
+                        self._reconnect_event.clear()
+            except BaseException:
+                await asyncio.wait_for(connection.close(), timeout=5.0)
+                raise
             self._websocket_deferred = False
             # "connected" / "Connection restored" are reported only once
             # this session has logged in (``_on_authenticated``): an open
@@ -3184,6 +3310,8 @@ class LoxoneConnection(LoxoneBaseConnection):
 
         _LOGGER.debug("Closing connection...")
         self._closed = True
+        self._retire_guarded_sends("connection closing")
+        self._send_generation += 1
         # A reconnect after this close re-runs the full ``open()``
         # bootstrap, as before the websocket could be deferred.
         self._websocket_deferred = False
@@ -3234,6 +3362,7 @@ class LoxoneConnection(LoxoneBaseConnection):
         # first reports the exceptions of any that already finished
         # so nothing is lost when the connection goes away.
         self._prune_tasks()
+        self._tasks.discard(asyncio.current_task())
         if self._tasks:
             _LOGGER.debug(
                 f"Cancelling {len(self._tasks)} background tasks..."
@@ -3392,34 +3521,101 @@ class LoxoneConnection(LoxoneBaseConnection):
         await self._signal_state(on_state, "disconnected")
 
     async def send_websocket_command(
-        self, device_uuid: str, value: Union[str, int, float]
+        self, device_uuid: str, value: Union[str, int, float],
+        *, is_current: Callable[[], bool] | None = None,
+        send_observer: SendObserver | None = None,
     ):
-        """Send a websocket command to the Miniserver.
+        """Enqueue a command, optionally awaiting exact socket-send completion.
 
-        value may be a str, int or float — it will be converted to string when sent.
+        With ``is_current=None`` (the default), preserve bounded enqueue-return
+        behaviour. With a synchronous predicate, return None only after this
+        item's actual socket.send succeeds within one 15-second total deadline.
+        This is NOT a device acknowledgement or physical-state guarantee.
+
+        Only literal True permits an attempt. Invalid/false/raising/async guards
+        raise RuntimeError (not sent); transport errors, TimeoutError and asyncio
+        cancellation retain their normal meanings. Predicates must be quick,
+        synchronous and side-effect-free. Callers own a latched currentness/ABA
+        predicate: polling cannot discover an unobserved external transition.
+        Cancellation/timeout before wire entry forbids later dispatch. After
+        entry, delivery may be uncertain; no rollback or automatic replay occurs,
+        and the transport requires normal fresh connection setup before reuse.
+
+        Values retain upstream str(value) serialisation, including legacy None.
+        Optional SendObserver delivers only stage/monotonic time/exception type,
+        asynchronously via call_soon in this admission context. It does not
+        change send semantics. Close it to drop pending/future observations.
         """
 
+        observation = send_observer._admit() if isinstance(send_observer, SendObserver) else None
         if not device_uuid or not isinstance(device_uuid, str):
+            if observation is not None:
+                observation.emit("refused")
             raise ValueError("device_uuid must be a non-empty string")
 
         # if value is None or not isinstance(value, (str, int, float)):
         #    raise ValueError("value must be a string, int, or float")
 
+        deadline = asyncio.get_running_loop().time() + 15.0 if is_current is not None else None
+        if is_current is not None:
+            try:
+                self._check_send_guard(is_current)
+            except BaseException as exc:
+                if observation is not None:
+                    observation.failure(exc)
+                raise
+            if (self._send_broken or self._closed or self._shutdown_event.is_set()
+                    or not self.is_connected):
+                if observation is not None:
+                    observation.emit("refused")
+                raise RuntimeError("Guarded command not sent: transport unavailable")
         try:
             command = "jdev/sps/io/{}/{}".format(device_uuid, str(value))
             _LOGGER.debug("Call send_websocket_command: {}".format(command))
 
             try:
                 # Use put_nowait with QueueFull exception handling for backpressure
-                self._message_queue.put_nowait(
-                    MessageForQueue(command=command, flag=True)
+                completion = (
+                    asyncio.get_running_loop().create_future()
+                    if is_current is not None else None
                 )
+                item = MessageForQueue(command, True, is_current, completion, deadline)
+                item.observation = observation
+                if completion is not None:
+                    item.connection = self.connection
+                    item.generation = self._send_generation
+                self._message_queue.put_nowait(item)
             except asyncio.QueueFull:
                 _LOGGER.error(
                     f"Message queue full (size: {self._message_queue.maxsize}), dropping command for {device_uuid}"
                 )
                 raise RuntimeError("Message queue is full, cannot send command")
-        except Exception as e:
+            if completion is not None:
+                self._guarded_sends[completion] = item
+                completed = False
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await completion
+                        if asyncio.get_running_loop().time() >= deadline:
+                            raise TimeoutError("Command send deadline expired")
+                        completed = True
+                finally:
+                    self._guarded_sends.pop(completion, None)
+                    item.invalidated = True
+                    if not completion.done():
+                        completion.cancel()
+                    elif not completion.cancelled():
+                        completion.exception()  # Consume even a simultaneous cancellation/error.
+                    if not completed and item.attempted and item.generation == self._send_generation:
+                        self._send_broken = True
+                        self._reconnect_event.set()
+                    if item.send_task is not None and not item.send_task.done():
+                        item.send_task.cancel()
+        except BaseException as e:
+            if observation is not None:
+                observation.failure(e)
+            if not isinstance(e, Exception):
+                raise
             _LOGGER.error(f"Failed to send websocket command: {e}")
             raise
 
