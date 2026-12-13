@@ -3457,8 +3457,9 @@ class LoxoneConnection(LoxoneBaseConnection):
         """The activity log of a control, as the Miniserver sends it.
 
         Each entry is a dict such as ``{"ts": ..., "what": ..., "trigger": ...,
-        "impacts": [...]}``; ``ts`` counts seconds since 2009-01-01 and the
-        texts are in the Miniserver's language. Entries can contain user names.
+        "impacts": [...]}``; ``ts`` is Unix time (unlike the timestamps in state
+        values, which count from 2009) and the texts are in the Miniserver's
+        language. Entries can contain user names.
 
         Raises ``LoxoneConnectionError`` without a logged-in connection,
         ``LoxoneTimeOutError`` if no reply arrives and ``LoxoneCommandError``
