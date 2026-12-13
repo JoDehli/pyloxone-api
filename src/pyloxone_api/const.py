@@ -79,6 +79,12 @@ CMD_GET_STRUCTURE_FILE: Final = "data/LoxAPP3.json"
 # Seconds to wait for the structure file on the websocket.
 STRUCTURE_FILE_TIMEOUT: Final = 60
 
+# Activity log of a control ("jdev/sps/io/<uuid>/gethistory"). Like the
+# structure file, the reply is a bare JSON document: a list of entries.
+CMD_CONTROL_HISTORY: Final = "jdev/sps/io/{}/gethistory"
+# Seconds to wait for it.
+CONTROL_HISTORY_TIMEOUT: Final = 10
+
 CMD_KEEP_ALIVE: Final = "keepalive"
 CMD_GET_API_KEY: Final = "/jdev/cfg/apiKey"
 # Preflight: ``hasEventSlots`` lives here (``local`` is read from apiKey).

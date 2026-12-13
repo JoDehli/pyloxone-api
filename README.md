@@ -87,6 +87,17 @@ only permitted for the Loxone App and Loxone Config. The library then raises
 `code`); temporary failures raise `LoxoneRemoteConnectError`, which `run()`
 retries.
 
+### Activity log of a control
+
+```python
+entries = await connection.get_control_history(control_uuid)
+```
+
+Returns the list the Miniserver keeps for a control with history
+(`details.hasHistory` in the structure file): time (`ts`, seconds since
+2009-01-01), `what` happened, its `impacts` and who or what triggered it.
+Entries can contain user names.
+
 The public API is exported from `pyloxone_api` (see `__all__`).
 Everything else is internal and may change between releases.
 
