@@ -35,7 +35,8 @@ from Crypto.PublicKey import RSA
 from Crypto.Random import get_random_bytes
 from Crypto.Util import Padding
 
-from .const import (AES_KEY_SIZE, CMD_AUTH_WITH_TOKEN, CMD_CHECK_TOKEN, CMD_ENABLE_UPDATES,
+from .const import (AES_KEY_SIZE, CMD_AUTH_WITH_TOKEN, CMD_CHECK_TOKEN, CMD_CONTROL_HISTORY,
+                    CMD_ENABLE_UPDATES, CONTROL_HISTORY_TIMEOUT,
                     CMD_GET_API_CONFIG,
                     CMD_GET_API_KEY, CMD_GET_KEY, CMD_GET_KEY_AND_SALT,
                     CMD_GET_PUBLIC_KEY, CMD_GET_VISUAL_PASSWD, CMD_KEEP_ALIVE,
@@ -56,7 +57,7 @@ from .remote_connect import (REMOTE_CONNECT_HOST, remote_connect_serial,
 from .token_store import (TokenStore, client_uuid_from_store, is_loxone_uuid,
                           make_binding, normalise_pin, pin_from_store,
                           token_from_store)
-from .exceptions import (LoxoneAuthEscalatedError,
+from .exceptions import (LoxoneAuthEscalatedError, LoxoneCommandError, LoxoneTimeOutError,
                          LoxoneNoEventSlotsError, LoxoneRemoteAccessDeniedError,
                          LoxoneConnectionClosedOk, LoxoneConnectionError,
                          LoxoneException, LoxoneMaxNumOfConnectionsError,
@@ -133,6 +134,8 @@ def is_auth_response(message: BaseMessage) -> bool:
 # Start of a command reply ({"LL": ...}). A text message that does not start
 # like this is a file, e.g. the structure file.
 _LL_ENVELOPE = re.compile(r'\s*\{\s*"LL"\s*:')
+# Start of a JSON list, e.g. the reply to "gethistory".
+_JSON_LIST = re.compile(r"\s*\[")
 
 
 # Pre-computed ``create_task`` names for the recv hot path. Building
@@ -600,6 +603,10 @@ class LoxoneBaseConnection:
         self._bootstrap_error: Optional[Exception] = None
         self._structure_fresh: bool = False
         self._structure_waiter: Optional[asyncio.Future] = None
+        # ``get_control_history``: the reply names no control, so only one
+        # request may wait at a time.
+        self._history_waiter: Optional[asyncio.Future] = None
+        self._history_lock = asyncio.Lock()
 
         # Validate and initialize token
         try:
@@ -2390,6 +2397,16 @@ class LoxoneConnection(LoxoneBaseConnection):
                     # The structure file: a JSON document, not an LL reply.
                     waiter.set_result(body)
                     return
+            history = self._history_waiter
+            if (
+                history is not None
+                and not history.done()
+                and msg_type == MessageType.TEXT
+            ):
+                body = check_and_decode_if_needed(body)
+                if _JSON_LIST.match(body):
+                    history.set_result(body)
+                    return
             try:
                 parsed_message = parse_message(body, msg_type)
             except Exception as e:
@@ -2397,6 +2414,16 @@ class LoxoneConnection(LoxoneBaseConnection):
                     f"Failed to parse body for {msg_type}: {e}"
                 )
                 return
+            if (
+                history is not None
+                and not history.done()
+                and isinstance(parsed_message, TextMessage)
+                and parsed_message.code != 200
+                and str(parsed_message.control).endswith("/gethistory")
+            ):
+                history.set_exception(
+                    LoxoneCommandError(parsed_message.code, "gethistory failed")
+                )
             # Fire-and-forget the internal event processing and
             # the external callback. ``await`` here would block
             # the recv loop on every status update — at the
@@ -3188,6 +3215,9 @@ class LoxoneConnection(LoxoneBaseConnection):
         # bootstrap, as before the websocket could be deferred.
         self._websocket_deferred = False
         self._structure_fresh = False
+        history = self._history_waiter
+        if history is not None and not history.done():
+            history.set_exception(LoxoneConnectionError("Connection closed"))
 
         # Drop any pending secure commands — they would never reach
         # the Miniserver and any stale visual hash should not be
@@ -3422,6 +3452,39 @@ class LoxoneConnection(LoxoneBaseConnection):
         except Exception as e:
             _LOGGER.error(f"Failed to send websocket command: {e}")
             raise
+
+    async def get_control_history(self, device_uuid: str) -> list[dict[str, Any]]:
+        """The activity log of a control, as the Miniserver sends it.
+
+        Each entry is a dict such as ``{"ts": ..., "what": ..., "trigger": ...,
+        "impacts": [...]}``; ``ts`` counts seconds since 2009-01-01 and the
+        texts are in the Miniserver's language. Entries can contain user names.
+
+        Raises ``LoxoneConnectionError`` without a logged-in connection,
+        ``LoxoneTimeOutError`` if no reply arrives and ``LoxoneCommandError``
+        if the Miniserver answers with an error.
+        """
+        if not device_uuid or not isinstance(device_uuid, str):
+            raise ValueError("device_uuid must be a non-empty string")
+
+        async with self._history_lock:
+            if not (self.is_connected and self._authenticated_event.is_set()):
+                raise LoxoneConnectionError("Not connected to the Miniserver")
+            waiter = asyncio.get_running_loop().create_future()
+            self._history_waiter = waiter
+            try:
+                await self._send_text_command(
+                    CMD_CONTROL_HISTORY.format(device_uuid), encrypted=True
+                )
+                data = await asyncio.wait_for(waiter, timeout=CONTROL_HISTORY_TIMEOUT)
+            except TimeoutError as e:
+                raise LoxoneTimeOutError("No reply to gethistory") from e
+            finally:
+                self._history_waiter = None
+        try:
+            return json.loads(data)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Invalid JSON in control history: {e}") from e
 
     async def send_secured_websocket_command(
         self, device_uuid: str, value: Union[str, int, float], code: str
