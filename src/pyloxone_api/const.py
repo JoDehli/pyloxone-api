@@ -113,5 +113,33 @@ CMD_GET_VISUAL_PASSWD: Final = "jdev/sys/getvisusalt/"
 # handled by ``FATAL_CLOSE_CODES`` in ``connection.py``.
 LLRSP_UNAUTHORISED_CODES: Final = frozenset({401, 423})
 
+# Two-step verification (Config 17.3, measured on firmware 17.3; not in the
+# published spec). ``getjwt`` answers a user with two-step verification with
+# one of these LL codes. 460 is the challenge: the client has to send the code.
+# 468 means the client did not announce it knows the second step
+# (``?method=...``). The others are failures of the second step.
+TWO_STEP_CODE_REQUIRED: Final = 460
+# Names as the Miniserver's own web interface calls them. 461, 462, 464 and 465
+# belong to the e-mail method, which this library does not support.
+TWO_STEP_CODE_NAMES: Final = {
+    460: "code_required",
+    461: "code_not_sent",
+    462: "no_address",
+    463: "wrong_code",
+    464: "code_expired",
+    465: "code_replaced",
+    466: "locked",
+    468: "client_too_old",
+    469: "totp_no_time",
+    470: "totp_blocked",
+    471: "factors_unreadable",
+    472: "setup_at_trust_source",
+    473: "totp_pending",
+}
+LLRSP_TWO_STEP_CODES: Final = frozenset(TWO_STEP_CODE_NAMES)
+# The ``method`` argument and the first firmware that knows it.
+TWO_STEP_METHOD_TOTP: Final = "totp"
+TWO_STEP_MIN_VERSION: Final = (17, 3, 11, 18)
+
 DEFAULT_TOKEN_PERSIST_NAME: Final = "lox_token.cfg"
 LOX_CONFIG: Final = "loxconfig"

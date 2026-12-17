@@ -63,6 +63,16 @@ existing findings (mostly E501). New files should be clean.
   is answered with code 200. Zero-byte padding is not needed for this path.
 - A token killed with `killtoken` is rejected by `authwithtoken` with 401.
 - `killtoken` needs the cleartext token. A hashed token is rejected with 401.
+- Two-step verification (TOTP, firmware 17.3): `getjwt` without a `method`
+  argument is answered with LL code 468 ("client too old"). With
+  `?method=totp` the answer is code 460 and
+  `{"otp": {"methods": ["totp"], "default": "totp", "length": 6}}`, and the
+  Miniserver closes the socket at once. `?method=totp&otp=<hash>` returns the
+  token, where `hash` is the lowercase hex of HMAC-SHA256(hex-decoded
+  `getkey2` key, digits of the code). The token is valid for about 90 days.
+  `authwithtoken`, `checktoken` and `refreshjwt` then work without a code.
+  The codes 460 to 473 come from the Miniserver's own web interface, not from
+  the published spec. Only 460 and 468 were seen on the device.
 - The documentation mentions 404 for `authwithtoken`, but it has not been
   measured on the device. The library treats 404 like 401 (drop the token and log in again).
 

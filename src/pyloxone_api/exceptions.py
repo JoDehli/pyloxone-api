@@ -86,6 +86,41 @@ class LoxoneUnauthorisedError(LoxoneRequestError):
     """Unauthorised web request. Incorrect credentials"""
 
 
+class LoxoneTwoStepError(LoxoneUnauthorisedError):
+    """The Miniserver wants a second factor, or refused the one it got.
+
+    Raised for the two-step codes 460 to 473 in the answer to ``getjwt``.
+    Final: ``run()`` does not retry it, because a retry cannot supply a code.
+
+    ``code`` is the LL code. ``otp_required`` is True for 460: the login
+    needs a code, so connect again with ``otp=``. ``methods`` and
+    ``length`` describe what the Miniserver accepts (for example
+    ``["totp"]`` and ``6``); both are empty or None when it did not say.
+    Other codes mean the code was wrong (463), expired, or blocked, or that
+    the user is not set up for it. ``const.TWO_STEP_CODE_NAMES`` maps each
+    code to a short name. Only the TOTP method is supported.
+    """
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        code: int,
+        methods: list[str] | None = None,
+        default: str | None = None,
+        length: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.methods = list(methods or [])
+        self.default = default
+        self.length = length
+
+    @property
+    def otp_required(self) -> bool:
+        return self.code == 460
+
+
 class LoxoneTokenError(LoxoneRequestError):
     """Unauthorised web request. Incorrect credentials"""
 

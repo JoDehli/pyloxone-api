@@ -69,6 +69,33 @@ for the password again. Refreshing the token (`refreshjwt`) needs no
 password either, and every new token is handed to the token store together
 with the public key pin.
 
+### Two-step verification (TOTP)
+
+A user with two-step verification (Loxone Config 17.3 and later, firmware
+17.3.11.18 and later) needs a one-time code from an authenticator app for the
+first login. Only the TOTP method is supported. Connect without a code first;
+the library raises `LoxoneTwoStepError` with `otp_required` set, then connect
+again with the six digits:
+
+```python
+try:
+    await LoxoneConnection(host, username, password).open()
+except LoxoneTwoStepError as err:
+    if not err.otp_required:
+        raise  # wrong code, blocked, not set up: see err.code
+    code = input("Code: ")
+    connection = LoxoneConnection(host, username, password, otp=code)
+    await connection.open()
+```
+
+The code is used once. The token that comes back is valid for about 90 days
+and is refreshed (`refreshjwt`) and reused (`authwithtoken`) without a code,
+so a stored token keeps the connection running. A code is only needed again
+if the token is lost or the Miniserver revokes it. `LoxoneTwoStepError` is a
+`LoxoneUnauthorisedError`, so `run()` does not retry it. `err.code` is the
+Miniserver's code (463 is a wrong code); `pyloxone_api.const.TWO_STEP_CODE_NAMES`
+names them all.
+
 ### Remote Connect
 
 To reach a Miniserver through Loxone Remote Connect, pass

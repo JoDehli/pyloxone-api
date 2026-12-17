@@ -8,6 +8,7 @@ https://github.com/JoDehli/pyloxone-api
 import asyncio
 import datetime
 import hashlib
+import hmac
 import inspect
 import ipaddress
 import json
@@ -42,7 +43,9 @@ from .const import (AES_KEY_SIZE, CMD_AUTH_WITH_TOKEN, CMD_CHECK_TOKEN, CMD_CONT
                     CMD_GET_PUBLIC_KEY, CMD_GET_VISUAL_PASSWD, CMD_KEEP_ALIVE,
                     CMD_KEY_EXCHANGE, CMD_KILL_TOKEN, CMD_REFRESH_TOKEN,
                     CMD_REFRESH_TOKEN_JSON_WEB, CMD_REQUEST_TOKEN,
-                    CMD_REQUEST_TOKEN_JSON_WEB, IV_BYTES, KEEP_ALIVE_PERIOD, LLRSP_UNAUTHORISED_CODES,
+                    CMD_REQUEST_TOKEN_JSON_WEB, IV_BYTES, KEEP_ALIVE_PERIOD, LLRSP_TWO_STEP_CODES,
+                    LLRSP_UNAUTHORISED_CODES, TWO_STEP_CODE_NAMES, TWO_STEP_METHOD_TOTP,
+                    TWO_STEP_MIN_VERSION,
                     CMD_GET_STRUCTURE_FILE, MAX_RECONNECT_DELAY, MAX_REFRESH_DELAY,
                     MAX_WEBSOCKET_MESSAGE_SIZE, MESSAGE_HEADER_SIZE,
                     TOKEN_MIN_REMAINING_SECONDS,
@@ -64,7 +67,7 @@ from .exceptions import (LoxoneAuthEscalatedError, LoxoneCommandError, LoxoneTim
                          LoxoneOutOfServiceException,
                          LoxonePublicKeyMismatchError,
                          LoxoneServiceUnAvailableError, LoxoneTokenError,
-                         LoxoneUnauthorisedError)
+                         LoxoneTwoStepError, LoxoneUnauthorisedError)
 from .loxone_http_client import LoxoneAsyncHttpClient
 from .loxone_token import LOXONE_EPOCH, LoxoneToken, LxJsonKeySalt
 from .message import (BaseMessage, BinaryFile, Keepalive, LLResponse,
@@ -399,6 +402,7 @@ class LoxoneBaseConnection:
         client_info: str = DEFAULT_CLIENT_INFO,
         token_permission: int = TOKEN_PERMISSION,
         public_key_pin: Optional[str] = None,
+        otp: Optional[str] = None,
     ):
         # Validate input parameters
         if not host or not isinstance(host, str):
@@ -445,6 +449,10 @@ class LoxoneBaseConnection:
             raise ValueError(
                 "public_key_pin must be 'sha256:' followed by 64 hex digits"
             )
+        if otp is not None and not (
+            isinstance(otp, str) and re.search(r"\d", otp)
+        ):
+            raise ValueError("otp must be a string with the digits of the code")
 
         self.host = host
         self.username = username
@@ -660,6 +668,10 @@ class LoxoneBaseConnection:
         # is saved with the token, so a restart keeps it.
         self.client_info = client_info
         self.token_permission = token_permission
+        # One-time code for the second step of the login (TOTP). It is
+        # sent with the next ``getjwt`` only and then dropped, because the
+        # Miniserver accepts a code once.
+        self._otp: Optional[str] = otp
         self.client_uuid: str = (
             client_uuid
             or self._stored_client_uuid(token)
@@ -1107,11 +1119,32 @@ class LoxoneBaseConnection:
             if self.miniserver_version < [10, 2]
             else CMD_REQUEST_TOKEN_JSON_WEB
         )
-        return (
+        command = (
             f"{cmd}/{credential_hash}/{self._encoded_username}/"
             f"{self.token_permission}/{self.client_uuid}/"
             f"{percent_encode_credential(self.client_info)}"
         )
+        if tuple(self.miniserver_version) < TWO_STEP_MIN_VERSION:
+            return command
+        # Announce that this client knows the second step. Without it a user
+        # with two-step verification gets code 468 and no way to continue.
+        command += f"?method={TWO_STEP_METHOD_TOTP}"
+        otp, self._otp = self._otp, None
+        if otp:
+            command += f"&otp={self._otp_hash(otp)}"
+        return command
+
+    def _otp_hash(self, otp: str) -> str:
+        """``HMAC-SHA256`` of the code's digits, keyed with the getkey2 key.
+
+        The key of *this* ``getkey2`` answer is used, so the hash is only good
+        for the request that follows it. The code may carry separators
+        ("123 456"); only the digits count.
+        """
+        digits = re.sub(r"\D", "", otp)
+        return hmac.new(
+            bytes.fromhex(self._key), digits.encode(), hashlib.sha256
+        ).hexdigest()
 
     def _check_can_login(self) -> None:
         """Refuse a login that can only fail: no password and no usable token.
@@ -2153,6 +2186,26 @@ class LoxoneConnection(LoxoneBaseConnection):
                 f"{context}: unauthorised (code {code})"
             )
             raise self._auth_failure
+        if code in LLRSP_TWO_STEP_CODES:
+            otp = getattr(mess_obj, "value_as_dict", None)
+            otp = otp.get("otp") if isinstance(otp, dict) else None
+            otp = otp if isinstance(otp, dict) else {}
+            length = otp.get("length")
+            _LOGGER.warning(
+                "Auth response in %s returned two-step code %d (%s)",
+                context,
+                code,
+                TWO_STEP_CODE_NAMES[code],
+            )
+            self._auth_failure = LoxoneTwoStepError(
+                f"{context}: two-step verification, code {code} "
+                f"({TWO_STEP_CODE_NAMES[code]})",
+                code=code,
+                methods=otp.get("methods") if isinstance(otp.get("methods"), list) else None,
+                default=otp.get("default") if isinstance(otp.get("default"), str) else None,
+                length=length if isinstance(length, int) else None,
+            )
+            raise self._auth_failure
         _LOGGER.warning(
             "Auth response in %s returned non-ok code %d",
             context,
@@ -3010,6 +3063,12 @@ class LoxoneConnection(LoxoneBaseConnection):
                 exc = listen.exception()
                 if exc is not None and not isinstance(exc, LoxoneConnectionClosedOk):
                     raise exc
+                # The Miniserver closes the socket right after it refuses
+                # a login (for example the two-step answer to ``getjwt``).
+                # The refusal was recorded by the event task; report it,
+                # not the close, so the caller can tell what went wrong.
+                if self._auth_failure is not None:
+                    raise self._auth_failure
                 raise LoxoneConnectionError(
                     "Websocket session ended before the structure file arrived"
                 )
