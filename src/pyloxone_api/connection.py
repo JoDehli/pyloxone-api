@@ -354,6 +354,10 @@ def build_loxone_url(
 class MessageForQueue:
     command: str
     flag: bool
+    # The secure command a ``getvisusalt`` request belongs to. If the
+    # request cannot be sent, no reply will come, so the command is
+    # dropped with it (``_send_queued``).
+    secured: "SecuredCommand | None" = None
 
 
 @dataclass
@@ -1454,6 +1458,37 @@ class LoxoneBaseConnection:
         await self._message_queue.put(MessageForQueue(command_text, True))
         return True
 
+    async def _send_queued(self, msg: MessageForQueue) -> None:
+        """Send one queued message; forget its secure command on failure.
+
+        Ordinary messages go straight to ``_send_text_command``. Only the
+        ``getvisusalt`` request of a secure command has ``secured`` set.
+        """
+        if msg.secured is None:
+            await self._send_text_command(msg.command, encrypted=msg.flag)
+            return
+        try:
+            await self._send_text_command(msg.command, encrypted=msg.flag)
+        except Exception:
+            self._forget_secured_command(msg.secured)
+            raise
+
+    def _forget_secured_command(self, cmd: SecuredCommand) -> None:
+        """Remove exactly ``cmd`` from the queue, if it is still there.
+
+        Compares by identity: ``SecuredCommand`` is a dataclass, so
+        ``deque.remove`` would match any command with equal fields. The
+        command may already be gone (expired, dropped, queue cleared).
+        """
+        for i, queued in enumerate(self._secured_queue):
+            if queued is cmd:
+                del self._secured_queue[i]
+                _LOGGER.warning(
+                    "Secure command for %s not sent: request failed",
+                    cmd.device_uuid,
+                )
+                return
+
     def _drop_next_secured_command(self, reason: str) -> None:
         """Discard the secure command a failed ``getvisusalt`` belongs to."""
         cmd = self._pop_secured_command()
@@ -2242,9 +2277,7 @@ class LoxoneConnection(LoxoneBaseConnection):
                         # The throughput characteristics are
                         # identical to a bare ``create_task``.
                         self._spawn_task(
-                            self._send_text_command(
-                                msg.command, encrypted=msg.flag
-                            ),
+                            self._send_queued(msg),
                             name="loxone.send-queued",
                         )
                         # Yield so the spawned send task gets
@@ -2283,7 +2316,7 @@ class LoxoneConnection(LoxoneBaseConnection):
                     msg = self._message_queue.get_nowait()
                     remaining_count += 1
                     try:
-                        await self._send_text_command(msg.command, encrypted=msg.flag)
+                        await self._send_queued(msg)
                     except Exception as e:
                         _LOGGER.error(f"Error processing final message: {e}")
                     finally:
@@ -3524,8 +3557,11 @@ class LoxoneConnection(LoxoneBaseConnection):
             # command may stay behind for a later reply to release.
             # There is no ``await`` between the two calls, so the
             # message worker cannot run in between.
+            secured = SecuredCommand(
+                device_uuid, value, code, epoch=self._connection_epoch
+            )
             self._message_queue.put_nowait(
-                MessageForQueue(command=command, flag=True)
+                MessageForQueue(command=command, flag=True, secured=secured)
             )
             # Stash the (device_uuid, value, code) tuple on the
             # secured-queue deque. The Miniserver's
@@ -3534,11 +3570,7 @@ class LoxoneConnection(LoxoneBaseConnection):
             # visual hash and forwards it to ``_message_queue``.
             # Replaces the previous opaque-coroutine-on-a-Queue
             # design — see :class:`SecuredCommand`.
-            self._secured_queue.append(
-                SecuredCommand(
-                    device_uuid, value, code, epoch=self._connection_epoch
-                )
-            )
+            self._secured_queue.append(secured)
         except Exception as e:
             _LOGGER.error(f"Failed to send secured websocket command: {e}")
             raise
