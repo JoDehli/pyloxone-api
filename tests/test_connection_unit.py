@@ -667,6 +667,22 @@ class TestSecuredQueueDrain:
         assert conn._message_queue.qsize() == 0
 
     @pytest.mark.asyncio
+    async def test_rejected_enqueue_leaves_no_pending_secured_command(self):
+        """A full message queue rejects the request. The caller sees the
+        error, so no ``SecuredCommand`` may stay behind: a later
+        ``getvisusalt`` reply would release it and run a command the
+        caller believes failed.
+        """
+        conn = self._make_conn()
+        for _ in range(conn._message_queue.maxsize):
+            conn._message_queue.put_nowait(MessageForQueue("x", True))
+
+        with pytest.raises(asyncio.QueueFull):
+            await conn.send_secured_websocket_command("dev-0", "v", "c")
+
+        assert conn._secured_queue == deque()
+
+    @pytest.mark.asyncio
     async def test_send_next_single_command(self):
         conn = self._make_conn()
         self._set_visual_hash(conn)

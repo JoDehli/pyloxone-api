@@ -3502,6 +3502,15 @@ class LoxoneConnection(LoxoneBaseConnection):
             # Lazy %-args, same rationale as ``_send_text_command``.
             _LOGGER.debug("Call send_secured_websocket_command: %s", command)
 
+            # Enqueue the ``getvisusalt`` request first. If the message
+            # queue is full this raises ``QueueFull`` and nothing else
+            # has happened: the caller sees the failure, so no secure
+            # command may stay behind for a later reply to release.
+            # There is no ``await`` between the two calls, so the
+            # message worker cannot run in between.
+            self._message_queue.put_nowait(
+                MessageForQueue(command=command, flag=True)
+            )
             # Stash the (device_uuid, value, code) tuple on the
             # secured-queue deque. The Miniserver's
             # ``getvisusalt`` response releases it via ``_send_next_secured_command``,
@@ -3511,9 +3520,6 @@ class LoxoneConnection(LoxoneBaseConnection):
             # design — see :class:`SecuredCommand`.
             self._secured_queue.append(
                 SecuredCommand(device_uuid, value, code)
-            )
-            self._message_queue.put_nowait(
-                MessageForQueue(command=command, flag=True)
             )
         except Exception as e:
             _LOGGER.error(f"Failed to send secured websocket command: {e}")
