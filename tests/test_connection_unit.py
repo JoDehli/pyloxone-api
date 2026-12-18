@@ -702,6 +702,70 @@ class TestSecuredQueueDrain:
         assert conn._secured_queue == deque()
 
     @pytest.mark.asyncio
+    async def test_failed_send_of_visusalt_request_drops_its_command(self):
+        """When the ``getvisusalt`` request itself cannot be sent, no
+        reply will ever come for it. Its ``SecuredCommand`` must go too,
+        or the reply to a later request would release it.
+        """
+        conn = self._make_conn()
+
+        async def failing_send(command="", encrypted=False):
+            raise ConnectionError("send failed")
+
+        conn._send_text_command = failing_send
+        await conn.send_secured_websocket_command("dev-0", "v", "c")
+        assert len(conn._secured_queue) == 1
+
+        worker = asyncio.create_task(conn._process_message())
+        try:
+            for _ in range(10):
+                await asyncio.sleep(0)
+            # Checked while the worker still runs: cancelling it would
+            # clear the deque anyway and hide the problem.
+            assert conn._message_queue.empty()
+            assert conn._secured_queue == deque()
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    async def test_failed_send_drops_only_its_own_command(self):
+        """Two secured commands, the second request fails to send: only
+        the second command goes. The first one is still released by its
+        reply.
+        """
+        conn = self._make_conn()
+        self._set_visual_hash(conn)
+        sent = []
+
+        async def second_fails(command="", encrypted=False):
+            sent.append(command)
+            if len(sent) == 2:
+                raise ConnectionError("send failed")
+
+        conn._send_text_command = second_fails
+        await conn.send_secured_websocket_command("dev-0", "v0", "c")
+        await conn.send_secured_websocket_command("dev-1", "v1", "c")
+
+        worker = asyncio.create_task(conn._process_message())
+        try:
+            for _ in range(10):
+                await asyncio.sleep(0)
+            await asyncio.gather(*conn._tasks, return_exceptions=True)
+            assert [c.device_uuid for c in conn._secured_queue] == ["dev-0"]
+            assert await conn._send_next_secured_command() is True
+            for _ in range(10):
+                await asyncio.sleep(0)
+            await asyncio.gather(*conn._tasks, return_exceptions=True)
+            # Two ``getvisusalt`` requests, then the released command:
+            # it is the first one.
+            assert len(sent) == 3
+            assert sent[2].endswith("/dev-0/v0")
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    @pytest.mark.asyncio
     async def test_send_next_single_command(self):
         conn = self._make_conn()
         self._set_visual_hash(conn)
