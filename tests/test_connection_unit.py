@@ -683,6 +683,25 @@ class TestSecuredQueueDrain:
         assert conn._secured_queue == deque()
 
     @pytest.mark.asyncio
+    async def test_command_of_an_older_socket_is_never_released(self):
+        """A reply on a new socket must not release a command that was
+        queued for an earlier socket, even if the deque was not cleared.
+        """
+        conn = self._make_conn()
+        self._set_visual_hash(conn)
+        await conn.send_secured_websocket_command("old", "v", "c")
+
+        conn._connection_epoch = 1  # a new websocket was opened
+        await conn.send_secured_websocket_command("new", "v", "c")
+
+        assert await conn._send_next_secured_command() is True
+        conn._message_queue.get_nowait()  # getvisusalt request, old
+        conn._message_queue.get_nowait()  # getvisusalt request, new
+        sent = conn._message_queue.get_nowait()
+        assert sent.command.endswith("/new/v")
+        assert conn._secured_queue == deque()
+
+    @pytest.mark.asyncio
     async def test_send_next_single_command(self):
         conn = self._make_conn()
         self._set_visual_hash(conn)

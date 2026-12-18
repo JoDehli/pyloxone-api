@@ -377,6 +377,10 @@ class SecuredCommand:
     # ``time.monotonic()`` when queued; commands older than
     # ``SECURED_COMMAND_TIMEOUT`` are dropped, never sent late.
     created: float = field(default_factory=time.monotonic)
+    # Number of the websocket the command was queued for
+    # (``LoxoneConnection._connection_epoch``). A reply on another
+    # socket never releases it.
+    epoch: int = 0
 
 
 class LoxoneBaseConnection:
@@ -705,6 +709,10 @@ class LoxoneBaseConnection:
         # and trivially drainable in O(n) by the ``getvisusalt``
         # handler.
         self._secured_queue: deque[SecuredCommand] = deque()
+        # Counts the websockets opened by this client. Secured commands
+        # remember it, so a reply on a new socket cannot release a
+        # command queued for an older one.
+        self._connection_epoch: int = 0
         self.message_header = None
 
     def _apply_url(self, scheme: str, url: str) -> None:
@@ -1401,6 +1409,13 @@ class LoxoneBaseConnection:
         now = time.monotonic()
         while self._secured_queue:
             cmd = self._secured_queue.popleft()
+            if cmd.epoch != self._connection_epoch:
+                _LOGGER.warning(
+                    "Secure command for %s dropped: queued for an earlier "
+                    "connection",
+                    cmd.device_uuid,
+                )
+                continue
             if now - cmd.created <= SECURED_COMMAND_TIMEOUT:
                 return cmd
             _LOGGER.warning(
@@ -3108,6 +3123,7 @@ class LoxoneConnection(LoxoneBaseConnection):
             # refreshjwt before the login (with an expired token after a
             # long outage).
             self._authenticated_event.clear()
+            self._connection_epoch += 1
             self.connection = connection
             self._websocket_deferred = False
             # "connected" / "Connection restored" are reported only once
@@ -3519,7 +3535,9 @@ class LoxoneConnection(LoxoneBaseConnection):
             # Replaces the previous opaque-coroutine-on-a-Queue
             # design — see :class:`SecuredCommand`.
             self._secured_queue.append(
-                SecuredCommand(device_uuid, value, code)
+                SecuredCommand(
+                    device_uuid, value, code, epoch=self._connection_epoch
+                )
             )
         except Exception as e:
             _LOGGER.error(f"Failed to send secured websocket command: {e}")
