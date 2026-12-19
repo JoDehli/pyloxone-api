@@ -307,3 +307,29 @@ async def test_rejected_stored_token_falls_back_to_password(servers):
     assert conn.get_token_dict()["token"] == "TOKEN"
     assert len(created) == 2
     assert any(c.startswith("jdev/sys/getjwt/") for c in created[1].sent)
+
+
+@pytest.mark.asyncio
+async def test_authwithtoken_423_is_final_in_open(servers, monkeypatch):
+    """User disabled (LL 423 on authwithtoken) is final: open() raises, no
+    second login, no update-enable, and the stored token stays."""
+    import datetime
+
+    from pyloxone_api.exceptions import LoxoneUnauthorisedError
+    from pyloxone_api.loxone_token import LOXONE_EPOCH
+
+    valid = (datetime.datetime.now() - LOXONE_EPOCH).total_seconds() + 100_000
+    conn = _conn(token={"token": "OLD", "valid_until": valid, "hash_alg": "SHA256"})
+    created = servers(conn, authwithtoken_code=423)
+    # The fake peer sends nothing after the 423: the keepalive loop is what
+    # notices the recorded failure, so shorten its period.
+    monkeypatch.setattr(conn_mod, "KEEP_ALIVE_PERIOD", 0.05)
+
+    with pytest.raises(LoxoneUnauthorisedError):
+        await conn.open(session=_HttpSession(), connect_websocket=False)
+
+    assert len(created) == 1, "no second login after a disabled user"
+    assert not any(c.startswith("jdev/sys/getjwt/") for c in created[0].sent)
+    assert "jdev/sps/enablebinstatusupdate" not in created[0].sent
+    assert conn.get_token_dict()["token"] == "OLD"
+    await conn.close()
