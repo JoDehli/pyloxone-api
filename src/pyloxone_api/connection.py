@@ -3828,6 +3828,11 @@ class LoxoneConnection(LoxoneBaseConnection):
                     self._reconnect_event.set()
                 else:
                     _LOGGER.debug("Got message authwithtoken")
+                    # 423 (user disabled) is final, like on getkey2 and
+                    # getjwt and like close code 4006. This must stay
+                    # after the TOKEN_REJECTED_CODES check: 401 is in
+                    # both sets and has to reach the token fallback.
+                    self._check_auth_response(mess_obj, "authwithtoken")
                     try:
                         # Cached-token authentication is a successful
                         # authentication path too. Signal the refresh
