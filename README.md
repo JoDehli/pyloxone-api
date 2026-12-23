@@ -98,6 +98,15 @@ Returns the list the Miniserver keeps for a control with history
 `what` happened, its `impacts` and who or what triggered it. Entries can
 contain user names.
 
+### Note of a control
+
+```python
+text = await connection.get_control_notes(control_uuid)
+```
+
+The note ("help text") of a control with `hasControlNotes` in the
+structure file, as plain text.
+
 The public API is exported from `pyloxone_api` (see `__all__`).
 Everything else is internal and may change between releases.
 
