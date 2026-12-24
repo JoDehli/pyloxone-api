@@ -85,6 +85,11 @@ CMD_CONTROL_HISTORY: Final = "jdev/sps/io/{}/gethistory"
 # Seconds to wait for it.
 CONTROL_HISTORY_TIMEOUT: Final = 10
 
+# Note ("help text") of a control. The reply is the bare text itself.
+CMD_CONTROL_NOTES: Final = "jdev/sps/io/{}/controlnotes"
+# Seconds to wait for it.
+CONTROL_NOTES_TIMEOUT: Final = 10
+
 CMD_KEEP_ALIVE: Final = "keepalive"
 CMD_GET_API_KEY: Final = "/jdev/cfg/apiKey"
 # Preflight: ``hasEventSlots`` lives here (``local`` is read from apiKey).

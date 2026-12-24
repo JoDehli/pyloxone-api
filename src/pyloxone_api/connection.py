@@ -35,8 +35,9 @@ from Crypto.PublicKey import RSA
 from Crypto.Random import get_random_bytes
 from Crypto.Util import Padding
 
-from .const import (AES_KEY_SIZE, CMD_AUTH_WITH_TOKEN, CMD_CHECK_TOKEN, CMD_CONTROL_HISTORY,
+from .const import (AES_KEY_SIZE, CMD_AUTH_WITH_TOKEN, CMD_CHECK_TOKEN, CMD_CONTROL_HISTORY, CMD_CONTROL_NOTES,
                     CMD_ENABLE_UPDATES, CONTROL_HISTORY_TIMEOUT,
+                    CONTROL_NOTES_TIMEOUT,
                     CMD_GET_API_CONFIG,
                     CMD_GET_API_KEY, CMD_GET_KEY, CMD_GET_KEY_AND_SALT,
                     CMD_GET_PUBLIC_KEY, CMD_GET_VISUAL_PASSWD, CMD_KEEP_ALIVE,
@@ -136,6 +137,8 @@ def is_auth_response(message: BaseMessage) -> bool:
 _LL_ENVELOPE = re.compile(r'\s*\{\s*"LL"\s*:')
 # Start of a JSON list, e.g. the reply to "gethistory".
 _JSON_LIST = re.compile(r"\s*\[")
+# Any text that is not a command reply, e.g. the reply to "controlnotes".
+_NOT_LL_ENVELOPE = re.compile(r'(?!\s*\{\s*"LL"\s*:)')
 
 
 # Pre-computed ``create_task`` names for the recv hot path. Building
@@ -611,10 +614,11 @@ class LoxoneBaseConnection:
         self._bootstrap_error: Optional[Exception] = None
         self._structure_fresh: bool = False
         self._structure_waiter: Optional[asyncio.Future] = None
-        # ``get_control_history``: the reply names no control, so only one
-        # request may wait at a time.
-        self._history_waiter: Optional[asyncio.Future] = None
-        self._history_lock = asyncio.Lock()
+        # ``get_control_history`` and ``get_control_notes``: the reply is bare
+        # (no LL envelope) and names no control, so only one of these requests
+        # may wait at a time. The waiter is (future, command name, matcher).
+        self._bare_waiter: Optional[tuple[asyncio.Future, str, re.Pattern]] = None
+        self._bare_lock = asyncio.Lock()
 
         # Validate and initialize token
         try:
@@ -2445,15 +2449,15 @@ class LoxoneConnection(LoxoneBaseConnection):
                     # The structure file: a JSON document, not an LL reply.
                     waiter.set_result(body)
                     return
-            history = self._history_waiter
+            bare = self._bare_waiter
             if (
-                history is not None
-                and not history.done()
+                bare is not None
+                and not bare[0].done()
                 and msg_type == MessageType.TEXT
             ):
                 body = check_and_decode_if_needed(body)
-                if _JSON_LIST.match(body):
-                    history.set_result(body)
+                if bare[2].match(body):
+                    bare[0].set_result(body)
                     return
             try:
                 parsed_message = parse_message(body, msg_type)
@@ -2463,14 +2467,14 @@ class LoxoneConnection(LoxoneBaseConnection):
                 )
                 return
             if (
-                history is not None
-                and not history.done()
+                bare is not None
+                and not bare[0].done()
                 and isinstance(parsed_message, TextMessage)
                 and parsed_message.code != 200
-                and str(parsed_message.control).endswith("/gethistory")
+                and str(parsed_message.control).endswith(f"/{bare[1]}")
             ):
-                history.set_exception(
-                    LoxoneCommandError(parsed_message.code, "gethistory failed")
+                bare[0].set_exception(
+                    LoxoneCommandError(parsed_message.code, f"{bare[1]} failed")
                 )
             # Fire-and-forget the internal event processing and
             # the external callback. ``await`` here would block
@@ -3264,9 +3268,9 @@ class LoxoneConnection(LoxoneBaseConnection):
         # bootstrap, as before the websocket could be deferred.
         self._websocket_deferred = False
         self._structure_fresh = False
-        history = self._history_waiter
-        if history is not None and not history.done():
-            history.set_exception(LoxoneConnectionError("Connection closed"))
+        bare = self._bare_waiter
+        if bare is not None and not bare[0].done():
+            bare[0].set_exception(LoxoneConnectionError("Connection closed"))
 
         # Drop any pending secure commands — they would never reach
         # the Miniserver and any stale visual hash should not be
@@ -3517,24 +3521,48 @@ class LoxoneConnection(LoxoneBaseConnection):
         if not device_uuid or not isinstance(device_uuid, str):
             raise ValueError("device_uuid must be a non-empty string")
 
-        async with self._history_lock:
-            if not (self.is_connected and self._authenticated_event.is_set()):
-                raise LoxoneConnectionError("Not connected to the Miniserver")
-            waiter = asyncio.get_running_loop().create_future()
-            self._history_waiter = waiter
-            try:
-                await self._send_text_command(
-                    CMD_CONTROL_HISTORY.format(device_uuid), encrypted=True
-                )
-                data = await asyncio.wait_for(waiter, timeout=CONTROL_HISTORY_TIMEOUT)
-            except TimeoutError as e:
-                raise LoxoneTimeOutError("No reply to gethistory") from e
-            finally:
-                self._history_waiter = None
+        data = await self._request_bare_reply(
+            CMD_CONTROL_HISTORY.format(device_uuid), _JSON_LIST, CONTROL_HISTORY_TIMEOUT
+        )
         try:
             return json.loads(data)
         except json.JSONDecodeError as e:
             raise ValueError(f"Invalid JSON in control history: {e}") from e
+
+    async def get_control_notes(self, device_uuid: str) -> str:
+        """The note ("help text") of a control, as plain text.
+
+        Only controls with ``hasControlNotes`` in the structure file have one.
+
+        Raises ``LoxoneConnectionError`` without a logged-in connection,
+        ``LoxoneTimeOutError`` if no reply arrives and ``LoxoneCommandError``
+        if the Miniserver answers with an error.
+        """
+        if not device_uuid or not isinstance(device_uuid, str):
+            raise ValueError("device_uuid must be a non-empty string")
+
+        data = await self._request_bare_reply(
+            CMD_CONTROL_NOTES.format(device_uuid), _NOT_LL_ENVELOPE, CONTROL_NOTES_TIMEOUT
+        )
+        return data.decode("utf-8") if isinstance(data, (bytes, bytearray)) else data
+
+    async def _request_bare_reply(
+        self, command: str, matcher: re.Pattern, timeout: float
+    ) -> str:
+        """Send ``command`` and return its reply, which has no LL envelope."""
+        name = command.rsplit("/", 1)[-1]
+        async with self._bare_lock:
+            if not (self.is_connected and self._authenticated_event.is_set()):
+                raise LoxoneConnectionError("Not connected to the Miniserver")
+            waiter = asyncio.get_running_loop().create_future()
+            self._bare_waiter = (waiter, name, matcher)
+            try:
+                await self._send_text_command(command, encrypted=True)
+                return await asyncio.wait_for(waiter, timeout=timeout)
+            except TimeoutError as e:
+                raise LoxoneTimeOutError(f"No reply to {name}") from e
+            finally:
+                self._bare_waiter = None
 
     async def send_secured_websocket_command(
         self, device_uuid: str, value: Union[str, int, float], code: str
