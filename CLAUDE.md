@@ -73,6 +73,9 @@ existing findings (mostly E501). New files should be clean.
   `authwithtoken`, `checktoken` and `refreshjwt` then work without a code.
   The codes 460 to 473 come from the Miniserver's own web interface, not from
   the published spec. Only 460 and 468 were seen on the device.
+- `getjwt` with `?method=totp` for a user without two-step verification returns
+  a token as before (password login, firmware 17.3.12.11). The suffix is
+  therefore sent for every user from 17.3.11.18 on; no special case is needed.
 - The documentation mentions 404 for `authwithtoken`, but it has not been
   measured on the device. The library treats 404 like 401 (drop the token and log in again).
 
