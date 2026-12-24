@@ -33,12 +33,17 @@ class FakeMiniserver:
     """``websockets`` client stand-in. ``sent`` lists the decrypted commands."""
 
     def __init__(self, conn, structure=None, authwithtoken_code: int = 200, version="2026-11-01 10:00:00",
-                 structure_message_type: int = 1):
+                 structure_message_type: int = 1, getjwt_reply=None,
+                 close_after_scripted_getjwt: bool = False):
         self.conn = conn
         self.structure = STRUCTURE if structure is None else structure
         self.authwithtoken_code = authwithtoken_code
         self.version = version
         self.structure_message_type = structure_message_type
+        # Optional ``command -> (code, value) | None`` to script the getjwt answer.
+        self.getjwt_reply = getjwt_reply
+        # A real Miniserver closes the socket right after a two-step reply.
+        self.close_after_scripted_getjwt = close_after_scripted_getjwt
         self.refreshed_token = "TOKEN2"
         self.next_key = "45464748"
         self.sent: list[str] = []
@@ -91,6 +96,12 @@ class FakeMiniserver:
         elif command.startswith("jdev/sys/getkey2/"):
             self._reply(ll(command, {"key": "41424344", "salt": "0011", "hashAlg": "SHA256"}))
         elif command.startswith("jdev/sys/getjwt/"):
+            scripted = self.getjwt_reply(command) if self.getjwt_reply else None
+            if scripted is not None:
+                self._reply(ll(command, scripted[1], scripted[0]))
+                if self.close_after_scripted_getjwt:
+                    self._inbox.put_nowait(None)
+                return
             valid = (datetime.datetime.now() - LOXONE_EPOCH).total_seconds() + 3_000_000
             self._reply(ll(command, {"token": "TOKEN", "validUntil": valid, "key": "41424344",
                                      "tokenRights": 4, "unsecurePass": False}))
