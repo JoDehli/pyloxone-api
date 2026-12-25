@@ -118,7 +118,7 @@ async def _open_until_redirect_is_handled(conn, redirect_url, monkeypatch):
     async def get_with_retry(url, connector, **kwargs):
         return reply, redirect_url
 
-    async def stop_open(connector):
+    async def stop_open(connector, **kwargs):
         raise LoxoneServiceUnAvailableError("stop after the apiKey step")
 
     monkeypatch.setattr(conn, "_get_with_retry", get_with_retry)

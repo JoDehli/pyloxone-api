@@ -2857,14 +2857,18 @@ class LoxoneConnection(LoxoneBaseConnection):
                 "Miniserver answered as a remote connection and local_only is set"
             )
 
-    async def _check_event_slots(self, connector: Any) -> None:
+    async def _check_event_slots(
+        self, connector: Any, *, max_tries: int = RECONNECT_TRIES
+    ) -> None:
         """Preflight over ``jdev/cfg/api``: refuse when no event slot is free.
 
         Only ``hasEventSlots == false`` is a verdict. A failed lookup or an
         unreadable reply is not: the connection goes on as before.
         """
         try:
-            data, _ = await self._get_with_retry(CMD_GET_API_CONFIG, connector)
+            data, _ = await self._get_with_retry(
+                CMD_GET_API_CONFIG, connector, max_tries=max_tries
+            )
             cfg = json.loads(LLResponse(data).value.replace("'", '"'))
             has_slots = cfg.get("hasEventSlots")
         except Exception as e:
@@ -2880,6 +2884,7 @@ class LoxoneConnection(LoxoneBaseConnection):
         session: aiohttp.ClientSession | None = None,
         *,
         connect_websocket: bool = True,
+        max_tries: int = RECONNECT_TRIES,
     ) -> LoxoneClientConnection | None:
         """Bootstrap, load the structure file and (by default) open the websocket.
 
@@ -2894,11 +2899,21 @@ class LoxoneConnection(LoxoneBaseConnection):
         exchange (issue #527: the Miniserver closes a websocket that is
         not authenticated within a few seconds). That session does not
         load the structure file again.
+
+        ``max_tries`` is the number of attempts for each HTTP request of
+        this bootstrap. ``1`` fails on the first network error without a
+        pause, for callers with a waiting user. It holds for this call only:
+        a reconnect uses the default. A value that is not an ``int`` of at
+        least 1 raises ``ValueError``.
         """
+        if isinstance(max_tries, bool) or not isinstance(max_tries, int):
+            raise ValueError("max_tries must be an int")
+        if max_tries < 1:
+            raise ValueError("max_tries must be at least 1")
         if self._closed:
             raise RuntimeError("Cannot open a closed connection")
 
-        await self._http_bootstrap(session)
+        await self._http_bootstrap(session, max_tries=max_tries)
         await self._load_structure_via_session()
 
         if not connect_websocket:
@@ -2907,7 +2922,10 @@ class LoxoneConnection(LoxoneBaseConnection):
         return await self._connect_websocket()
 
     async def _http_bootstrap(
-        self, session: aiohttp.ClientSession | None = None
+        self,
+        session: aiohttp.ClientSession | None = None,
+        *,
+        max_tries: int = RECONNECT_TRIES,
     ) -> None:
         """apiKey, cfg/api and public key over HTTP, then the session key.
 
@@ -2936,7 +2954,7 @@ class LoxoneConnection(LoxoneBaseConnection):
             # errors are retried with backoff ``min(base * 2**n, max)``
             # plus ±20% jitter.  See :meth:`_get_with_retry`.
             api_key_data, api_key_redirect = await self._get_with_retry(
-                CMD_GET_API_KEY, connector
+                CMD_GET_API_KEY, connector, max_tries=max_tries
             )
             # ``_get_with_retry`` returns the body bytes and the
             # final URL after any redirect.  The previous inline loop
@@ -2992,11 +3010,11 @@ class LoxoneConnection(LoxoneBaseConnection):
             # After the redirect: the HTTPS hint depends on the final scheme.
             self._apply_api_key_info(value)
 
-            await self._check_event_slots(connector)
+            await self._check_event_slots(connector, max_tries=max_tries)
 
             # Get the public key.  Same retry helper as above.
             pk_data_text, _ = await self._get_with_retry(
-                CMD_GET_PUBLIC_KEY, connector
+                CMD_GET_PUBLIC_KEY, connector, max_tries=max_tries
             )
 
             try:

@@ -42,6 +42,11 @@ connection = LoxoneConnection(host, username, password, port=8080)
    and enable state updates. After a reconnect the structure file is loaded
    again on that session, after the login and before `"connected"`.
 
+If the Miniserver cannot be reached, `open()` tries each HTTP request five
+times, with growing pauses (over a minute in total). When a user is waiting,
+for example in a login form, use `open(max_tries=1)`: it fails after the first
+attempt. The value holds for this call only; reconnects keep five tries.
+
 ### Keeping the token between runs
 
 A token lets the library log in without the password. To keep it across
