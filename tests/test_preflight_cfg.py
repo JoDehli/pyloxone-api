@@ -48,7 +48,7 @@ class _Fetch:
         self.exc = exc
         self.calls: list[str] = []
 
-    async def __call__(self, command, connector):
+    async def __call__(self, command, connector, **kwargs):
         self.calls.append(command)
         if self.exc is not None:
             raise self.exc
