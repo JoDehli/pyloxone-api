@@ -1,6 +1,6 @@
 # Callbacks
 
-`pyloxone_api` calls back into your code in four places. None of them
+`pyloxone_api` calls back into your code in five places. None of them
 raises into the library: a failing callback is logged and the connection
 keeps running.
 
@@ -9,13 +9,15 @@ keeps running.
 | `LoxoneConnection(...)` | `executor` | `executor(target, *args)` | must return an awaitable | invalid JSON raises `ValueError`, any other failure `RuntimeError`, both from the structure load |
 | `LoxoneConnection(...)` | `token_change_callback` | `token_dict` (dict) | either | logged as WARNING, never raised |
 | `LoxoneConnection(...)` | `token_store` | `save(token)` / `load()` (see [TOKEN-STORE.md](TOKEN-STORE.md)) | sync | logged as WARNING, never raised |
+| `LoxoneConnection(...)` | `structure_cache` | `load()` / `save(structure)` (see [STRUCTURE-CACHE.md](STRUCTURE-CACHE.md)) | sync, run through `executor` | logged as WARNING, never raised |
 | `run(...)` | `on_state` | `state` (str) | either | logged as WARNING, never raised |
 | `run(...)` / `start_listening(...)` | `callback` | `msg.as_dict()` (dict) | either | logged as ERROR with traceback, never raised |
 
 ## `executor`
 
 Moves blocking work off the event loop. The library uses it for
-`json.loads` of the structure file, which can be several megabytes.
+`json.loads` of the structure file, which can be several megabytes, and for
+`structure_cache`.
 
 ```python
 conn = LoxoneConnection(host, username, password, executor=loop_executor)
