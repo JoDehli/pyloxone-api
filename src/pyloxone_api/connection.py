@@ -2151,10 +2151,15 @@ class LoxoneConnection(LoxoneBaseConnection):
         """Whether the Miniserver still has the structure file ``kept``.
 
         A file loaded under another firmware counts as outdated: an update
-        may change the file without a new ``lastModified``.
+        may change the file without a new ``lastModified``. So does an
+        unknown firmware version, as an update could not be noticed.
         """
         last_modified = kept.get("lastModified")
-        if not last_modified or kept.get("softwareVersion") != self.miniserver_version:
+        if (
+            not last_modified
+            or not self.miniserver_version
+            or kept.get("softwareVersion") != self.miniserver_version
+        ):
             return False
         try:
             # The timeout also covers waiting for the lock: a request of the
@@ -2169,7 +2174,7 @@ class LoxoneConnection(LoxoneBaseConnection):
                     reply = LLResponse(await waiter)
                 finally:
                     self._bare_waiter = None
-        except (TimeoutError, ValueError) as e:
+        except (TimeoutError, ValueError, LoxoneCommandError) as e:
             _LOGGER.debug("No usable structure file version, downloading: %r", e)
             return False
         return reply.code == 200 and reply.value == str(last_modified)

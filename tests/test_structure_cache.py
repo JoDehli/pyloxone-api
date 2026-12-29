@@ -159,6 +159,45 @@ class TestInMemory:
             await _stop(conn, task)
 
     @pytest.mark.asyncio
+    async def test_error_reply_in_unknown_form_downloads(self, servers, monkeypatch):
+        """The reply pattern misses this one, so the request itself fails."""
+        original = FakeMiniserver._answer
+
+        def refuse(self, command):
+            if command == "jdev/sps/LoxAPPversion3":
+                self._reply(
+                    '{"LL": {"value": {}, "control": "dev/sps/LoxAPPversion3",'
+                    ' "code": "404"}}'
+                )
+            else:
+                original(self, command)
+
+        monkeypatch.setattr(FakeMiniserver, "_answer", refuse)
+        conn = _conn()
+        created = servers(conn)
+        await conn.open(connect_websocket=False)
+
+        conn._structure_fresh = False
+        task = await _listen_until_updates(conn, created, 1)
+        try:
+            assert "data/LoxAPP3.json" in created[1].sent
+        finally:
+            await _stop(conn, task)
+
+    @pytest.mark.asyncio
+    async def test_unknown_firmware_is_never_current(self, servers):
+        """Two unknown versions are equal, but do not prove the same firmware."""
+        conn = _conn()
+        servers(conn)
+        conn.miniserver_version = []
+
+        async def must_not_ask(*args, **kwargs):
+            raise AssertionError("asked for the version")
+
+        conn._send_text_command = must_not_ask
+        assert not await conn._structure_is_current({**CACHED, "softwareVersion": []})
+
+    @pytest.mark.asyncio
     async def test_busy_lock_of_an_old_request_downloads(self, servers, monkeypatch):
         monkeypatch.setattr(conn_mod, "STRUCTURE_VERSION_TIMEOUT", 0.05)
         conn = _conn()
