@@ -19,13 +19,13 @@ on `127.0.0.1` that shows the structure as a tree with live state values.
 From the repository root, with the address:
 
 ```bash
-python dev_tools/web.py --host 192.168.1.10 --port 80 admin
+python dev_tools/web.py --host 192.168.1.10 --port 80 <user>
 ```
 
 or let it search the local network:
 
 ```bash
-python dev_tools/web.py --discover admin
+python dev_tools/web.py --discover <user>
 ```
 
 Then open <http://127.0.0.1:8124/> in a browser. The page refreshes itself
@@ -61,19 +61,19 @@ and shows the value of each state as it changes.
 
 ```bash
 # Password from the environment, no prompt
-LOXONE_PASSWORD='...' python dev_tools/web.py --host 192.168.1.10 admin
+LOXONE_PASSWORD='...' python dev_tools/web.py --host 192.168.1.10 <user>
 
 # Only one control, page on another port
-python dev_tools/web.py --host 192.168.1.10 --uuid 0a1b2c3d-... --web-port 8200 admin
+python dev_tools/web.py --host 192.168.1.10 --uuid 0a1b2c3d-... --web-port 8200 <user>
 
 # Several controls
-python dev_tools/web.py --host 192.168.1.10 --uuid UUID1 --uuid UUID2 admin
+python dev_tools/web.py --host 192.168.1.10 --uuid UUID1 --uuid UUID2 <user>
 
 # Discover, then pick if several answer
-python dev_tools/web.py --discover admin
+python dev_tools/web.py --discover <user>
 
 # Debug a connection that does not come up
-python dev_tools/web.py --host 192.168.1.10 --verbose admin
+python dev_tools/web.py --host 192.168.1.10 --verbose <user>
 ```
 
 The password is never taken from the command line, because other users
@@ -96,6 +96,6 @@ could read it from the process list.
 The package also has a plain CLI that prints the traffic without a web page:
 
 ```bash
-python -m pyloxone_api 192.168.1.10 80 admin --format raw
-python -m pyloxone_api 192.168.1.10 80 admin --format pretty
+python -m pyloxone_api 192.168.1.10 80 <user> --format raw
+python -m pyloxone_api 192.168.1.10 80 <user> --format pretty
 ```

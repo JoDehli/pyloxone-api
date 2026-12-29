@@ -3,11 +3,11 @@
 Serves the structure file as a tree with live state values on
 ``127.0.0.1``. Run it from the repository root, either with an address::
 
-    python dev_tools/web.py --host 192.168.1.10 --port 80 admin
+    python dev_tools/web.py --host 192.168.1.10 --port 80 <user>
 
 or let it search the local network for Miniservers::
 
-    python dev_tools/web.py --discover admin
+    python dev_tools/web.py --discover <user>
 
 If several Miniservers answer, you pick one from a list.
 
