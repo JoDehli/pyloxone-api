@@ -78,6 +78,10 @@ LOXAPPPATH: Final = "/data/LoxAPP3.json"
 CMD_GET_STRUCTURE_FILE: Final = "data/LoxAPP3.json"
 # Seconds to wait for the structure file on the websocket.
 STRUCTURE_FILE_TIMEOUT: Final = 60
+# Version of the structure file; equals its ``lastModified``.
+CMD_GET_STRUCTURE_VERSION: Final = "jdev/sps/LoxAPPversion3"
+# Seconds to wait for it. Without a reply the file is downloaded.
+STRUCTURE_VERSION_TIMEOUT: Final = 10
 
 # Activity log of a control ("jdev/sps/io/<uuid>/gethistory"). Like the
 # structure file, the reply is a bare JSON document: a list of entries.

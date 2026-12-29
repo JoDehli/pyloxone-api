@@ -47,17 +47,20 @@ from .const import (AES_KEY_SIZE, CMD_AUTH_WITH_TOKEN, CMD_CHECK_TOKEN, CMD_CONT
                     CMD_REQUEST_TOKEN_JSON_WEB, IV_BYTES, KEEP_ALIVE_PERIOD, LLRSP_TWO_STEP_CODES,
                     LLRSP_UNAUTHORISED_CODES, TWO_STEP_CODE_NAMES, TWO_STEP_METHOD_TOTP,
                     TWO_STEP_MIN_VERSION,
-                    CMD_GET_STRUCTURE_FILE, MAX_RECONNECT_DELAY, MAX_REFRESH_DELAY,
+                    CMD_GET_STRUCTURE_FILE, CMD_GET_STRUCTURE_VERSION,
+                    MAX_RECONNECT_DELAY, MAX_REFRESH_DELAY,
                     MAX_WEBSOCKET_MESSAGE_SIZE, MESSAGE_HEADER_SIZE,
                     TOKEN_MIN_REMAINING_SECONDS,
                     RECONNECT_DELAY, RECONNECT_TRIES, SALT_BYTES,
                     SALT_MAX_AGE_SECONDS, SALT_MAX_USE_COUNT,
-                    SECURED_COMMAND_TIMEOUT, STRUCTURE_FILE_TIMEOUT, TIMEOUT,
+                    SECURED_COMMAND_TIMEOUT, STRUCTURE_FILE_TIMEOUT,
+                    STRUCTURE_VERSION_TIMEOUT, TIMEOUT,
                     DEFAULT_CLIENT_INFO, TOKEN_PERMISSION, TOKEN_PERMISSION_APP,
                     TOKEN_PERMISSION_WEB, TOKEN_REFRESH_MAX_FAILURES,
                     WEBSOCKET_CLOSE_TIMEOUT, WEBSOCKET_READ_TIMEOUT)
 from .remote_connect import (REMOTE_CONNECT_HOST, remote_connect_serial,
                              resolve_remote_address)
+from .structure_cache import StructureCache, cached_structure_for
 from .token_store import (TokenStore, client_uuid_from_store, is_loxone_uuid,
                           make_binding, normalise_pin, pin_from_store,
                           token_from_store)
@@ -142,6 +145,11 @@ _LL_ENVELOPE = re.compile(r'\s*\{\s*"LL"\s*:')
 _JSON_LIST = re.compile(r"\s*\[")
 # Any text that is not a command reply, e.g. the reply to "controlnotes".
 _NOT_LL_ENVELOPE = re.compile(r'(?!\s*\{\s*"LL"\s*:)')
+
+# Reply to ``jdev/sps/LoxAPPversion3``.
+_STRUCTURE_VERSION_REPLY = re.compile(
+    r'\s*\{\s*"LL"\s*:\s*\{[^}]*"control"\s*:\s*"j?dev/sps/LoxAPPversion3"'
+)
 
 
 # Pre-computed ``create_task`` names for the recv hot path. Building
@@ -414,6 +422,7 @@ class LoxoneBaseConnection:
         token_permission: int = TOKEN_PERMISSION,
         public_key_pin: Optional[str] = None,
         otp: Optional[str] = None,
+        structure_cache: Optional[StructureCache] = None,
     ):
         # Validate input parameters
         if not host or not isinstance(host, str):
@@ -464,6 +473,13 @@ class LoxoneBaseConnection:
             isinstance(otp, str) and re.search(r"\d", otp)
         ):
             raise ValueError("otp must be a string with the digits of the code")
+        if structure_cache is not None and not (
+            callable(getattr(structure_cache, "load", None))
+            and callable(getattr(structure_cache, "save", None))
+        ):
+            raise ValueError("structure_cache needs load() and save() methods")
+        # Optional application-side persistence (see structure_cache.py).
+        self._structure_cache: Optional[StructureCache] = structure_cache
 
         self.host = host
         self.username = username
@@ -2098,7 +2114,19 @@ class LoxoneConnection(LoxoneBaseConnection):
         )
 
     async def _download_structure_file(self) -> None:
-        """``data/LoxAPP3.json`` over the websocket into ``structure_file``."""
+        """Fill ``structure_file`` for this session.
+
+        A kept file (in memory, else from ``structure_cache``) is reused when
+        the Miniserver still reports its version. Otherwise
+        ``data/LoxAPP3.json`` is downloaded over the websocket and handed to
+        the cache.
+        """
+        kept = self.structure_file or await self._load_cached_structure()
+        if kept and await self._structure_is_current(kept):
+            _LOGGER.debug("Structure file unchanged, not downloading it")
+            self.structure_file = kept
+            return
+
         waiter = asyncio.get_running_loop().create_future()
         self._structure_waiter = waiter
         try:
@@ -2110,16 +2138,70 @@ class LoxoneConnection(LoxoneBaseConnection):
             # Often a few megabytes: parse off the event loop when an
             # executor was supplied (Home Assistant passes
             # ``hass.async_add_executor_job``).
-            if self.executor is not None:
-                structure = await self.executor(json.loads, data)
-            else:
-                structure = json.loads(data)
+            structure = await self._run_blocking(json.loads, data)
         except json.JSONDecodeError as e:
             raise ValueError(f"Invalid JSON in structure file: {e}") from e
         if not isinstance(structure, dict):
             raise ValueError("Structure file is not a JSON object")
         structure["softwareVersion"] = self.miniserver_version  # FIXME Legacy use only
         self.structure_file = structure
+        await self._save_cached_structure(structure)
+
+    async def _structure_is_current(self, kept: dict) -> bool:
+        """Whether the Miniserver still has the structure file ``kept``.
+
+        A file loaded under another firmware counts as outdated: an update
+        may change the file without a new ``lastModified``. So does an
+        unknown firmware version, as an update could not be noticed.
+        """
+        last_modified = kept.get("lastModified")
+        if (
+            not last_modified
+            or not self.miniserver_version
+            or kept.get("softwareVersion") != self.miniserver_version
+        ):
+            return False
+        try:
+            # The timeout also covers waiting for the lock: a request of the
+            # previous session may still hold it.
+            async with asyncio.timeout(STRUCTURE_VERSION_TIMEOUT), self._bare_lock:
+                waiter = asyncio.get_running_loop().create_future()
+                self._bare_waiter = (waiter, "LoxAPPversion3", _STRUCTURE_VERSION_REPLY)
+                try:
+                    await self._send_text_command(
+                        CMD_GET_STRUCTURE_VERSION, encrypted=False
+                    )
+                    reply = LLResponse(await waiter)
+                finally:
+                    self._bare_waiter = None
+        except (TimeoutError, ValueError, LoxoneCommandError) as e:
+            _LOGGER.debug("No usable structure file version, downloading: %r", e)
+            return False
+        return reply.code == 200 and reply.value == str(last_modified)
+
+    async def _run_blocking(self, target: Callable[..., Any], *args: Any) -> Any:
+        """Run ``target`` through the executor if one was supplied."""
+        if self.executor is not None:
+            return await self.executor(target, *args)
+        return target(*args)
+
+    async def _load_cached_structure(self) -> Optional[dict]:
+        if self._structure_cache is None:
+            return None
+        try:
+            data = await self._run_blocking(self._structure_cache.load)
+            return cached_structure_for(data, self.miniserver_serial)
+        except Exception as e:
+            _LOGGER.warning("structure_cache.load failed: %s", e)
+            return None
+
+    async def _save_cached_structure(self, structure: dict) -> None:
+        if self._structure_cache is None:
+            return
+        try:
+            await self._run_blocking(self._structure_cache.save, structure)
+        except Exception as e:
+            _LOGGER.warning("structure_cache.save failed: %s", e, exc_info=True)
 
     async def _on_authenticated(self) -> None:
         """This session has logged in (authwithtoken / gettoken / getjwt).
@@ -3122,7 +3204,9 @@ class LoxoneConnection(LoxoneBaseConnection):
         try:
             finished, _ = await asyncio.wait(
                 {listen, done_wait},
-                timeout=STRUCTURE_FILE_TIMEOUT + (self.timeout or TIMEOUT) * 2,
+                timeout=STRUCTURE_VERSION_TIMEOUT
+                + STRUCTURE_FILE_TIMEOUT
+                + (self.timeout or TIMEOUT) * 2,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if done_wait in finished:

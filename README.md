@@ -40,7 +40,8 @@ connection = LoxoneConnection(host, username, password, port=8080)
    `connection.structure_file` is filled.
 3. `start_listening()` / `run()` open the websocket for listening, log in
    and enable state updates. After a reconnect the structure file is loaded
-   again on that session, after the login and before `"connected"`.
+   again on that session, after the login and before `"connected"`, unless
+   `jdev/sps/LoxAPPversion3` shows that it is unchanged.
 
 If the Miniserver cannot be reached, `open()` tries each HTTP request five
 times, with growing pauses (over a minute in total). When a user is waiting,
@@ -149,6 +150,7 @@ API-compatible with it.
 
 - [Callbacks](https://github.com/JoDehli/pyloxone-api/blob/main/docs/CALLBACKS.md): what the library calls back into, when, and what happens on errors.
 - [Saving the token](https://github.com/JoDehli/pyloxone-api/blob/main/docs/TOKEN-STORE.md): keep the login token between restarts with `token_store`.
+- [Caching the structure file](https://github.com/JoDehli/pyloxone-api/blob/main/docs/STRUCTURE-CACHE.md): skip downloading an unchanged `LoxAPP3.json` after a restart.
 - [Live web view](https://github.com/JoDehli/pyloxone-api/blob/main/dev_tools/README.md): a developer tool that shows a Miniserver's structure and live values in the browser.
 
 ## Development
