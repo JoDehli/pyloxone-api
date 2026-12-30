@@ -33,7 +33,7 @@ connection = LoxoneConnection(host, username, password, port=8080)
 ### How a connection starts
 
 1. HTTP: `jdev/cfg/apiKey`, `jdev/cfg/api` and the public key. These
-   requests need no login, so no credentials are sent over HTTP.
+   requests need no login, so no credentials are sent with them.
 2. `open()` loads the structure file (`LoxAPP3.json`) on a short websocket
    session: key exchange, login with the token (or the password hash, if
    there is no usable token), `data/LoxAPP3.json`, close. After `open()`,
@@ -139,6 +139,48 @@ text = await connection.get_control_notes(control_uuid)
 
 The note ("help text") of a control with `hasControlNotes` in the
 structure file, as plain text.
+
+### Command over HTTP with a reply
+
+```python
+values = await connection.http_command(control_uuid, "getNodeValue/day/uuid1,uuid2")
+```
+
+Sends a command to a control and returns the reply, for values the
+Miniserver only delivers on request. It is a separate HTTP request next to
+the websocket, so websocket commands and state updates go on meanwhile.
+
+- **Connection**: the websocket must be logged in, because its token is used.
+  Before the login, during a reconnect and after `close()` nothing is sent.
+- **Security**: every command fetches a new key and sends a hash of the
+  token, inside an encrypted command. The password is never sent, the user
+  name only encrypted. The reply is not encrypted by the command: over
+  `http://` it is readable in the network, over `https://` TLS protects it.
+- **Command text**: pass plain text. Special characters are percent-encoded
+  (UTF-8) by the library, so do not encode them yourself.
+- **Result**: a JSON object or list becomes a `dict` or `list`, also when the
+  Miniserver sends it as a string. Everything else is a `str`, numbers too
+  (`"1"`).
+- **Limits**: one request at a time, further calls wait. Each request may
+  take 10 seconds, not counting the wait.
+- **Polling**: while the Miniserver works on a request, it answers the
+  websocket a little later (measured on a Gen 1: about 25 ms instead of
+  10 ms). Do not poll more often than needed, for example once a minute, and
+  ask for several uuids in one command.
+
+Errors reach only the caller. The connection and the token stay as they are,
+and nothing is retried:
+
+| Exception | Meaning |
+| --- | --- |
+| `LoxoneConnectionError` | not logged in, or a network error |
+| `LoxoneTokenError` | no valid token |
+| `LoxoneTimeOutError` | no reply within 10 seconds |
+| `LoxoneCommandError` | the Miniserver refused; see `code` (401, 403, 404, ...) |
+| `LoxoneRequestError` | the reply cannot be used |
+
+`LoxoneTokenError` is a subclass of `LoxoneRequestError`. If you poll, stop
+after code 401: too many failed logins can block the user.
 
 The public API is exported from `pyloxone_api` (see `__all__`).
 Everything else is internal and may change between releases.

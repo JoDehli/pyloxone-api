@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
 import aiohttp
+from yarl import URL
 
 from .const import TIMEOUT
 from .exceptions import (LoxoneMaxNumOfConnectionsError,
@@ -41,6 +42,16 @@ def _basic_auth_header(username: str, password: str) -> str:
         raise ValueError('A ":" is not allowed in login (RFC 7617#section-2)')
     credentials = f"{username}:{password}".encode("utf-8")
     return "Basic " + base64.b64encode(credentials).decode("ascii")
+
+
+async def _do_not_repeat(request, handler):
+    """aiohttp middleware: turn a dropped connection into an error that aiohttp
+    does not answer with a second attempt."""
+    try:
+        return await handler(request)
+    except (aiohttp.ClientOSError, aiohttp.ServerDisconnectedError) as err:
+        name = type(err).__name__
+    raise aiohttp.ClientConnectionError(name)
 
 
 class LoxoneAsyncHttpClient:
@@ -180,6 +191,32 @@ class LoxoneAsyncHttpClient:
             raise RuntimeError(
                 f"Unexpected error during HTTP request: {err}"
             ) from err
+
+    async def get_quietly(self, path: str) -> tuple[int, bytes]:
+        """GET ``path`` once and return status and body, for any status.
+
+        For requests that carry secrets: unlike :meth:`get`, nothing is
+        logged, and aiohttp's errors (which can contain the URL) pass
+        through, so the caller must not log them. ``path`` goes out exactly
+        as given, it must already be percent-encoded. Redirects are not
+        followed. The caller sets the time limit.
+        """
+        # aiohttp repeats a GET by itself when the connection drops without a
+        # reply. A command must not run twice, so both ways to stop that are
+        # used: a middleware (aiohttp 3.12 and later) and the method name in
+        # lower case, which 3.11 sends as "GET" but does not repeat. See
+        # ``test_a_dropped_request_is_not_repeated``.
+        options = {}
+        if hasattr(aiohttp, "ClientHandlerType"):
+            options["middlewares"] = (_do_not_repeat,)
+        async with self.session.request(
+            "get",
+            URL(f"{self.base_url}{path}", encoded=True),
+            allow_redirects=False,
+            ssl=self.verify_ssl,
+            **options,
+        ) as response:
+            return response.status, await response.read()
 
     async def close(self):
         if self._closed:
