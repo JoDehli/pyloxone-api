@@ -32,6 +32,7 @@ existing findings (mostly E501). New files should be clean.
 - `src/pyloxone_api/token_store.py`: the `TokenStore` protocol and validation of stored tokens.
 - `src/pyloxone_api/structure_cache.py`: the `StructureCache` protocol (optional persistence of `LoxAPP3.json`).
 - `src/pyloxone_api/const.py`, `exceptions.py`: constants and exceptions.
+- `src/pyloxone_api/http_command.py`: encryption and reply parsing for `http_command` (pure functions).
 - `src/pyloxone_api/loxone_http_client.py`: HTTP requests (bootstrap, structure file).
 - `docs/CALLBACKS.md`, `docs/TOKEN-STORE.md`: public documentation.
 - `release.md`: the release procedure.
@@ -79,6 +80,14 @@ existing findings (mostly E501). New files should be clean.
   therefore sent for every user from 17.3.11.18 on; no special case is needed.
 - The documentation mentions 404 for `authwithtoken`, but it has not been
   measured on the device. The library treats 404 like 401 (drop the token and log in again).
+- Encrypted commands over HTTP (firmware 17.3.12.11, `http`): `jdev/sys/enc`
+  with its own AES key per request (`?sk=`), zero-byte padding and
+  `?autht={hash}&user={user}` inside the cipher is answered with 200. The hash
+  uses a key from `jdev/sys/getkey` over HTTP. `gethistory` replies without an
+  LL envelope there too.
+- HTTP commands sent back to back slow the websocket replies of a Gen 1 down:
+  median 25 ms instead of 10 ms, maximum 56 ms. One command (getkey included)
+  takes about 170 ms.
 
 ## Decisions
 
@@ -103,6 +112,13 @@ existing findings (mostly E501). New files should be clean.
   with the token). Loxone does not publish its root certificate, so the
   chain check the spec describes is not possible; a different key later
   raises `LoxonePublicKeyMismatchError`, which is final.
+- `http_command` encrypts only the request (`enc`, not `fenc`), over https too.
+  It only reads the state of the websocket session, and an error reaches only
+  the caller.
+- `http_command` never sends a command twice. aiohttp repeats a dropped GET by
+  itself; `get_quietly` in `loxone_http_client.py` stops that with a middleware
+  (aiohttp 3.12 and later) and the lower case method name (3.11). Keep both.
+  A test guards this.
 - The source distribution excludes internal notes (`[tool.hatch.build.targets.sdist]`).
   Internal notes do not belong in the repository.
 
@@ -111,5 +127,7 @@ existing findings (mostly E501). New files should be clean.
 - Keepalive: the rule "90 s without data means dead" has not been checked yet.
 - `hasEventSlots` via `jdev/cfg/api` before connecting is implemented, but not
   yet used as the behavior for 4008.
+- `http_command` with a real Energy Flow Monitor: form of the reply, and comma
+  or semicolon between the uuids. Also not tested on a device: https.
 - Request-response model (queue per keyword): benchmark first, then decide.
 - The full handover with the history lives locally and is not in the repository.

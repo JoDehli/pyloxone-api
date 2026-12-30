@@ -55,7 +55,8 @@ from .const import (AES_KEY_SIZE, CMD_AUTH_WITH_TOKEN, CMD_CHECK_TOKEN, CMD_CONT
                     SALT_MAX_AGE_SECONDS, SALT_MAX_USE_COUNT,
                     SECURED_COMMAND_TIMEOUT, STABLE_SESSION_SECONDS, STRUCTURE_FILE_TIMEOUT,
                     STRUCTURE_VERSION_TIMEOUT, TIMEOUT,
-                    DEFAULT_CLIENT_INFO, TOKEN_PERMISSION, TOKEN_PERMISSION_APP,
+                    DEFAULT_CLIENT_INFO, HTTP_COMMAND_TIMEOUT,
+                    TOKEN_PERMISSION, TOKEN_PERMISSION_APP,
                     TOKEN_PERMISSION_WEB, TOKEN_REFRESH_MAX_FAILURES,
                     WEBSOCKET_CLOSE_TIMEOUT, WEBSOCKET_READ_TIMEOUT)
 from .remote_connect import (REMOTE_CONNECT_HOST, remote_connect_serial,
@@ -72,6 +73,8 @@ from .exceptions import (LoxoneAuthEscalatedError, LoxoneCommandError, LoxoneTim
                          LoxonePublicKeyMismatchError,
                          LoxoneServiceUnAvailableError, LoxoneTokenError,
                          LoxoneTwoStepError, LoxoneUnauthorisedError)
+from .http_command import (encode_command, encrypt_command, parse_key,
+                           parse_reply)
 from .loxone_http_client import LoxoneAsyncHttpClient
 from .loxone_token import LOXONE_EPOCH, LoxoneToken, LxJsonKeySalt
 from .message import (BaseMessage, BinaryFile, Keepalive, LLResponse,
@@ -646,6 +649,10 @@ class LoxoneBaseConnection:
         # may wait at a time. The waiter is (future, command name, matcher).
         self._bare_waiter: Optional[tuple[asyncio.Future, str, re.Pattern]] = None
         self._bare_lock = asyncio.Lock()
+        # ``http_command``: one request at a time, over the aiohttp session
+        # passed to ``open()`` (never closed here) while that one is open.
+        self._http_command_lock = asyncio.Lock()
+        self._http_session: Optional[aiohttp.ClientSession] = None
 
         # Validate and initialize token
         try:
@@ -1373,13 +1380,16 @@ class LoxoneBaseConnection:
         _LOGGER.debug("check_token: reply code %s", code)
         return code == 200
 
-    def _hash_token(self):
+    def _hash_token(self, key: Optional[str] = None):
+        """HMAC of the token with ``key`` (hex); default: the websocket's key."""
+        if key is None:
+            key = self._key
         try:
             if not self._token or not self._token.token:
                 _LOGGER.error("No token available to hash")
                 return None
 
-            if not self._key:
+            if not key:
                 _LOGGER.error("No key available for token hashing")
                 return None
 
@@ -1394,7 +1404,7 @@ class LoxoneBaseConnection:
                 return None
 
             try:
-                key_bytes = bytes.fromhex(self._key)
+                key_bytes = bytes.fromhex(key)
             except ValueError as e:
                 _LOGGER.error(f"Invalid hex key format: {e}")
                 return None
@@ -2999,6 +3009,7 @@ class LoxoneConnection(LoxoneBaseConnection):
         if self._closed:
             raise RuntimeError("Cannot open a closed connection")
 
+        self._http_session = session
         await self._http_bootstrap(session, max_tries=max_tries)
         await self._load_structure_via_session()
 
@@ -3720,6 +3731,104 @@ class LoxoneConnection(LoxoneBaseConnection):
             CMD_CONTROL_NOTES.format(device_uuid), _NOT_LL_ENVELOPE, CONTROL_NOTES_TIMEOUT
         )
         return data.decode("utf-8") if isinstance(data, (bytes, bytearray)) else data
+
+    async def http_command(self, device_uuid: str, command: str) -> Any:
+        """Send a command to a control over HTTP and return the reply.
+
+        For values the Miniserver only delivers on request, for example
+        ``http_command(uuid, "getNodeValue/day/uuid1,uuid2")``. The request
+        does not use the websocket or its queue. ``command`` is plain text;
+        special characters are percent-encoded here.
+
+        Needs a logged-in websocket connection, because the login uses its
+        token: ``jdev/sys/getkey`` supplies a new key for every command, and
+        the token hash goes out inside the encrypted command. User name and
+        password are never sent in readable form.
+
+        Returns the value of the reply. A JSON object or list becomes a
+        ``dict`` or ``list``, also when the Miniserver sends it as a string.
+        Everything else, numbers included, is returned as ``str``. A reply
+        without an LL envelope counts as the value itself.
+
+        One request runs at a time, others wait for it. Each may take
+        ``HTTP_COMMAND_TIMEOUT`` seconds, without the time spent waiting.
+
+        Errors reach only the caller; the connection stays as it is and
+        nothing is retried. Raises ``LoxoneConnectionError`` without a
+        logged-in connection or on a network error, ``LoxoneTokenError``
+        without a valid token, ``LoxoneTimeOutError``, ``LoxoneCommandError``
+        with the Miniserver's error ``code`` and ``LoxoneRequestError`` for an
+        unusable reply. Do not simply repeat a command after code 401: too
+        many failed logins can block the user.
+        """
+        if not device_uuid or not isinstance(device_uuid, str):
+            raise ValueError("device_uuid must be a non-empty string")
+        if not command or not isinstance(command, str):
+            raise ValueError("command must be a non-empty string")
+
+        path = encode_command(f"jdev/sps/io/{device_uuid}/{command}")
+        async with self._http_command_lock:
+            self._check_http_command_possible()
+            # aiohttp's errors can contain the URL. The new error is raised
+            # outside the ``except`` block, so it does not carry them along.
+            try:
+                async with asyncio.timeout(HTTP_COMMAND_TIMEOUT):
+                    status, body = await self._http_command_request(path)
+            except TimeoutError:
+                error = LoxoneTimeOutError("No reply to the HTTP command")
+            except (aiohttp.ClientError, OSError) as e:
+                error = LoxoneConnectionError(
+                    f"HTTP command failed: {type(e).__name__}"
+                )
+            else:
+                return parse_reply(status, body)
+            raise error
+
+    def _check_http_command_possible(self) -> None:
+        """Raise unless this session is logged in and has a valid token."""
+        if (
+            self._closed
+            or self._shutdown_event.is_set()
+            or not self.is_connected
+            or not self._authenticated_event.is_set()
+        ):
+            raise LoxoneConnectionError("Not connected to the Miniserver")
+        token = self._token
+        if (
+            not token.token
+            or not token.valid_until
+            or token.seconds_to_expire() <= TOKEN_MIN_REMAINING_SECONDS
+        ):
+            raise LoxoneTokenError("No valid token for the HTTP command")
+
+    async def _http_command_request(self, path: str) -> tuple[int, bytes]:
+        """Fetch a key, then send the command with the token hash."""
+        epoch = self._connection_epoch
+        session = self._http_session
+        client = LoxoneAsyncHttpClient(
+            url=self.url,
+            scheme=self.scheme,
+            verify_ssl=self.verify_ssl,
+            session=None if session is None or session.closed else session,
+        )
+        try:
+            key = parse_key(*await client.get_quietly(f"/{CMD_GET_KEY}"))
+            # The connection may have dropped in the meantime. The token is
+            # read only now, because a refresh may have replaced it.
+            self._check_http_command_possible()
+            if epoch != self._connection_epoch:
+                raise LoxoneConnectionError("The connection was replaced")
+            token_hash = self._hash_token(key)
+            if token_hash is None:
+                raise LoxoneTokenError("Failed to hash the token")
+            return await client.get_quietly(
+                encrypt_command(
+                    f"{path}?autht={token_hash}&user={self._encoded_username}",
+                    self._public_key,
+                )
+            )
+        finally:
+            await client.close()
 
     async def _request_bare_reply(
         self, command: str, matcher: re.Pattern, timeout: float

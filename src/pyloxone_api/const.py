@@ -98,6 +98,9 @@ CMD_CONTROL_NOTES: Final = "jdev/sps/io/{}/controlnotes"
 # Seconds to wait for it.
 CONTROL_NOTES_TIMEOUT: Final = 10
 
+# Seconds for one ``http_command``: getkey and the command together.
+HTTP_COMMAND_TIMEOUT: Final = 10
+
 CMD_KEEP_ALIVE: Final = "keepalive"
 CMD_GET_API_KEY: Final = "/jdev/cfg/apiKey"
 # Preflight: ``hasEventSlots`` lives here (``local`` is read from apiKey).
