@@ -55,7 +55,7 @@ availability without watching tasks.
 |---|---|
 | `"connected"` | Authenticated and listening. Fired again after every successful reconnect. |
 | `"disconnected"` | The connection was closed, by you or by the library. |
-| `"failed"` | A reconnect attempt failed. `run()` retries with backoff. |
+| `"failed"` | A reconnect attempt failed. `run()` retries with backoff, which starts over after a session of at least five minutes. |
 
 ```python
 def on_state(state: str) -> None:

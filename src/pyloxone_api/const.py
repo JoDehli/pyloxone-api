@@ -33,6 +33,10 @@ WEBSOCKET_READ_TIMEOUT: Final = 90
 DELAY_CHECK_TOKEN_REFRESH: Final = 20
 TIMEOUT: Final = 30
 KEEP_ALIVE_PERIOD: Final = 30
+# Seconds a session must last after its login before the next drop starts the
+# reconnect backoff over. Shorter sessions keep backing off, otherwise a
+# connection that is accepted and closed again would be retried every second.
+STABLE_SESSION_SECONDS: Final = 300
 THROTTLE_CHECK_TOKEN_STILL_VALID: Final = (
     90  # 90 * KEEP_ALIVE_PERIOD -> 43200 sek -> 6 h
 )

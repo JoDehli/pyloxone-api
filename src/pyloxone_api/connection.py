@@ -53,7 +53,7 @@ from .const import (AES_KEY_SIZE, CMD_AUTH_WITH_TOKEN, CMD_CHECK_TOKEN, CMD_CONT
                     TOKEN_MIN_REMAINING_SECONDS,
                     RECONNECT_DELAY, RECONNECT_TRIES, SALT_BYTES,
                     SALT_MAX_AGE_SECONDS, SALT_MAX_USE_COUNT,
-                    SECURED_COMMAND_TIMEOUT, STRUCTURE_FILE_TIMEOUT,
+                    SECURED_COMMAND_TIMEOUT, STABLE_SESSION_SECONDS, STRUCTURE_FILE_TIMEOUT,
                     STRUCTURE_VERSION_TIMEOUT, TIMEOUT,
                     DEFAULT_CLIENT_INFO, TOKEN_PERMISSION, TOKEN_PERMISSION_APP,
                     TOKEN_PERMISSION_WEB, TOKEN_REFRESH_MAX_FAILURES,
@@ -567,6 +567,9 @@ class LoxoneBaseConnection:
         # ("connection restored") regardless of how many
         # background tasks notice the drop.
         self._confirmed_connected: bool = False
+        # Login time (monotonic) of the current session, ``None`` before the
+        # login. ``run()`` uses it to start the backoff over.
+        self._authenticated_at: Optional[float] = None
         self._outage_active: bool = False
 
         # Parse the server input to extract scheme if present
@@ -2211,6 +2214,7 @@ class LoxoneConnection(LoxoneBaseConnection):
         "Connection restored" INFO (the very first connect stays silent).
         """
         self._authenticated_event.set()
+        self._authenticated_at = time.monotonic()
         self._confirmed_connected = True
         self._note_connection_restored()
         await self._signal_state(self._on_state, "connected")
@@ -3546,7 +3550,8 @@ class LoxoneConnection(LoxoneBaseConnection):
             ``OSError``, ``TimeoutError``,
             ``websockets.exceptions.ConnectionClosed``:
             close, sleep ``min(base·2^n, max_delay)`` with ±20%
-            jitter, retry.
+            jitter, retry. ``n`` starts over after a session that
+            lasted ``STABLE_SESSION_SECONDS`` after its login.
           - Anything else — log ERROR, propagate.
 
         ``on_state(state)`` (optional) is fired with one of
@@ -3566,6 +3571,7 @@ class LoxoneConnection(LoxoneBaseConnection):
         attempt = 0
         try:
             while not self._shutdown_event.is_set():
+                self._authenticated_at = None
                 try:
                     # ``start_listening`` calls ``open()`` if
                     # needed and blocks until the connection is
@@ -3604,6 +3610,14 @@ class LoxoneConnection(LoxoneBaseConnection):
                         f"session error: {e}"
                     )
                     await self._signal_state(on_state, "disconnected")
+                    if (
+                        self._authenticated_at is not None
+                        and time.monotonic() - self._authenticated_at
+                        >= STABLE_SESSION_SECONDS
+                    ):
+                        # The session was stable: this is a new outage,
+                        # not one more failure of the previous one.
+                        attempt = 0
                     attempt += 1
                     delay = min(base_delay * (2 ** (attempt - 1)), max_delay)
                     jitter = delay * 0.2 * (2 * random.random() - 1)
