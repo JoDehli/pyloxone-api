@@ -182,6 +182,21 @@ and nothing is retried:
 `LoxoneTokenError` is a subclass of `LoxoneRequestError`. If you poll, stop
 after code 401: too many failed logins can block the user.
 
+### Icon file
+
+```python
+data = await connection.get_file("IconsFilled/house.svg")
+```
+
+Downloads an icon and returns its content as `bytes`. The path is the name
+from the structure file (`defaultIcon` of a control, `image` of a room or
+category); anything that is not the name of an icon raises `ValueError`.
+
+The request works like `http_command`, with the same conditions, limits and
+exceptions. A file that does not exist is a `LoxoneCommandError` with code 404.
+Keep the result: the library does not cache it. The content is not checked, so
+clean an SVG before you put it into a web page.
+
 The public API is exported from `pyloxone_api` (see `__all__`).
 Everything else is internal and may change between releases.
 

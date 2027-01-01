@@ -32,7 +32,7 @@ existing findings (mostly E501). New files should be clean.
 - `src/pyloxone_api/token_store.py`: the `TokenStore` protocol and validation of stored tokens.
 - `src/pyloxone_api/structure_cache.py`: the `StructureCache` protocol (optional persistence of `LoxAPP3.json`).
 - `src/pyloxone_api/const.py`, `exceptions.py`: constants and exceptions.
-- `src/pyloxone_api/http_command.py`: encryption and reply parsing for `http_command` (pure functions).
+- `src/pyloxone_api/http_command.py`: encryption and reply parsing for `http_command` and `get_file` (pure functions).
 - `src/pyloxone_api/loxone_http_client.py`: HTTP requests (bootstrap, structure file).
 - `docs/CALLBACKS.md`, `docs/TOKEN-STORE.md`: public documentation.
 - `release.md`: the release procedure.
@@ -88,6 +88,10 @@ existing findings (mostly E501). New files should be clean.
 - HTTP commands sent back to back slow the websocket replies of a Gen 1 down:
   median 25 ms instead of 10 ms, maximum 56 ms. One command (getkey included)
   takes about 170 ms.
+- Icon files over the same HTTP request (firmware 17.3.12.11, `http`): an SVG
+  from `IconsFilled/` is answered with 200 and the plain file, a missing one
+  with HTTP status 404. It takes 0.3 to 0.5 s. The spec only documents the
+  websocket for icons. PNG and uuid names were not tested on a device.
 
 ## Decisions
 
@@ -119,6 +123,9 @@ existing findings (mostly E501). New files should be clean.
   itself; `get_quietly` in `loxone_http_client.py` stops that with a middleware
   (aiohttp 3.12 and later) and the lower case method name (3.11). Keep both.
   A test guards this.
+- `get_file` only accepts names of icons, so an application cannot use it to
+  send commands or read other files. It uses HTTP because every reply then
+  belongs to its request; on the websocket a file comes without its name.
 - The source distribution excludes internal notes (`[tool.hatch.build.targets.sdist]`).
   Internal notes do not belong in the repository.
 
