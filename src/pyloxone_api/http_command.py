@@ -1,4 +1,4 @@
-"""Pure helpers for ``LoxoneConnection.http_command`` (no IO, no state).
+"""Pure helpers for ``http_command`` and ``get_file`` (no IO, no state).
 
 The request follows "Command Encryption: Step-by-step Guide HTTP Requests" of
 the spec "Communicating with the Miniserver". Error messages never quote a
@@ -21,6 +21,12 @@ from .const import AES_KEY_SIZE, CMD_ENCRYPT_CMD, IV_BYTES, SALT_BYTES
 from .exceptions import LoxoneCommandError, LoxoneRequestError
 
 _HEX_KEY = re.compile(r"(?:[0-9a-fA-F]{2})+")
+# The names of icons in the structure file: one file in one of the two icon
+# folders, or a uuid (as in the spec "Communicating with the Miniserver").
+_ICON_PATH = re.compile(
+    r"Icons(?:Filled)?/[^/\\\x00-\x1f\x7f.][^/\\\x00-\x1f\x7f]*"
+    r"|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{16}(?:\.(?:svg|png))?"
+)
 
 
 def encode_command(command: str) -> str:
@@ -98,6 +104,23 @@ def parse_reply(status: int, body: bytes) -> Any:
     if isinstance(value, str):
         return _json_or_text(value)
     return value if isinstance(value, (dict, list)) else json.dumps(value)
+
+
+def is_icon_path(path: Any) -> bool:
+    """Whether ``path`` names an icon, and not a command or another file."""
+    return isinstance(path, str) and _ICON_PATH.fullmatch(path) is not None
+
+
+def parse_file(status: int, body: bytes) -> bytes:
+    """The content of a file; see ``LoxoneConnection.get_file``."""
+    if status != 200:
+        raise _command_error(status)
+    if not body or body.lstrip()[:1] == b"{":
+        # No picture starts like this. An LL envelope with an error code
+        # raises that code.
+        parse_reply(status, body)
+        raise LoxoneRequestError("The reply is not a file")
+    return body
 
 
 def _json_or_text(text: str) -> Any:

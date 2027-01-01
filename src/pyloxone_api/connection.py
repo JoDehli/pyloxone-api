@@ -73,8 +73,8 @@ from .exceptions import (LoxoneAuthEscalatedError, LoxoneCommandError, LoxoneTim
                          LoxonePublicKeyMismatchError,
                          LoxoneServiceUnAvailableError, LoxoneTokenError,
                          LoxoneTwoStepError, LoxoneUnauthorisedError)
-from .http_command import (encode_command, encrypt_command, parse_key,
-                           parse_reply)
+from .http_command import (encode_command, encrypt_command, is_icon_path,
+                           parse_file, parse_key, parse_reply)
 from .loxone_http_client import LoxoneAsyncHttpClient
 from .loxone_token import LOXONE_EPOCH, LoxoneToken, LxJsonKeySalt
 from .message import (BaseMessage, BinaryFile, Keepalive, LLResponse,
@@ -3767,21 +3767,40 @@ class LoxoneConnection(LoxoneBaseConnection):
             raise ValueError("command must be a non-empty string")
 
         path = encode_command(f"jdev/sps/io/{device_uuid}/{command}")
+        return parse_reply(*await self._http_request_in_turn(path))
+
+    async def get_file(self, path: str) -> bytes:
+        """Download an icon file over HTTP and return its content.
+
+        ``path`` is the name from the structure file, for example
+        ``IconsFilled/house.svg`` or ``{uuid}.svg``; any other path raises
+        ``ValueError``. The content is returned as the Miniserver sends it
+        and is not checked: an icon uploaded by a user may be a PNG, or an
+        SVG with a script in it. Nothing is cached here.
+
+        The request works like :meth:`http_command`, shares its queue and
+        time limit, and raises the same errors. A file that does not exist is
+        a ``LoxoneCommandError`` with code 404.
+        """
+        if not is_icon_path(path):
+            raise ValueError("path must be the name of an icon file")
+        return parse_file(*await self._http_request_in_turn(encode_command(path)))
+
+    async def _http_request_in_turn(self, path: str) -> tuple[int, bytes]:
+        """One authenticated request at a time, with the time limit."""
         async with self._http_command_lock:
             self._check_http_command_possible()
             # aiohttp's errors can contain the URL. The new error is raised
             # outside the ``except`` block, so it does not carry them along.
             try:
                 async with asyncio.timeout(HTTP_COMMAND_TIMEOUT):
-                    status, body = await self._http_command_request(path)
+                    return await self._http_command_request(path)
             except TimeoutError:
                 error = LoxoneTimeOutError("No reply to the HTTP command")
             except (aiohttp.ClientError, OSError) as e:
                 error = LoxoneConnectionError(
                     f"HTTP command failed: {type(e).__name__}"
                 )
-            else:
-                return parse_reply(status, body)
             raise error
 
     def _check_http_command_possible(self) -> None:
