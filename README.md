@@ -194,8 +194,12 @@ category); anything that is not the name of an icon raises `ValueError`.
 
 The request works like `http_command`, with the same conditions, limits and
 exceptions. A file that does not exist is a `LoxoneCommandError` with code 404.
-Keep the result: the library does not cache it. The content is not checked, so
-clean an SVG before you put it into a web page.
+
+- **Time**: icons are downloaded one after the other, about 0.4 seconds each
+  (measured on firmware 17.3 over `http://`). Load only the icons you need.
+- **Cache**: keep the result, the library does not.
+- **Content**: it is not checked. An uploaded icon can be a PNG, and an SVG can
+  contain a script, so clean it before you put it into a web page.
 
 The public API is exported from `pyloxone_api` (see `__all__`).
 Everything else is internal and may change between releases.

@@ -90,7 +90,8 @@ existing findings (mostly E501). New files should be clean.
   takes about 170 ms.
 - Icon files over the same HTTP request (firmware 17.3.12.11, `http`): an SVG
   from `IconsFilled/` is answered with 200 and the plain file, a missing one
-  with HTTP status 404. It takes 0.3 to 0.5 s. The spec only documents the
+  with HTTP status 404. It takes 0.3 to 0.5 s, and two requests at the same
+  time wait for each other (0.4 and 0.8 s). The spec only documents the
   websocket for icons. PNG and uuid names were not tested on a device.
 
 ## Decisions
@@ -127,6 +128,8 @@ existing findings (mostly E501). New files should be clean.
   send commands or read other files. It uses HTTP because every reply then
   belongs to its request; on the websocket a file comes without its name.
 - The source distribution excludes internal notes (`[tool.hatch.build.targets.sdist]`).
+  It takes untracked files too: in 0.9.1 a local code index was found in it
+  before the upload. Look into the sdist before every release.
   Internal notes do not belong in the repository.
 
 ## Open items
