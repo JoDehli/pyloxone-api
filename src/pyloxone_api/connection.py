@@ -48,6 +48,7 @@ from .const import (AES_KEY_SIZE, CMD_AUTH_WITH_TOKEN, CMD_CHECK_TOKEN, CMD_CONT
                     LLRSP_UNAUTHORISED_CODES, TWO_STEP_CODE_NAMES, TWO_STEP_METHOD_TOTP,
                     TWO_STEP_MIN_VERSION,
                     CMD_GET_STRUCTURE_FILE, CMD_GET_STRUCTURE_VERSION,
+                    CONTROL_COMMAND_GAP, CONTROL_REPLY_TIMEOUT,
                     MAX_RECONNECT_DELAY, MAX_REFRESH_DELAY,
                     MAX_WEBSOCKET_MESSAGE_SIZE, MESSAGE_HEADER_SIZE,
                     TOKEN_MIN_REMAINING_SECONDS,
@@ -313,6 +314,22 @@ def _command_path_for_log(command: str) -> str:
     return f"{path}/…" if len(parts) > keep else path
 
 
+# A level or colour as a slider sends it. Group 1 is the kind of value.
+_SLIDER_VALUE = re.compile(
+    r"(setBrightness/|(?:hsv|temp)(?=\())?(?:-?\d+(?:\.\d+)?|\([\d.,\s-]*\))"
+)
+
+
+def _slider_kind(value: str) -> str | None:
+    """Return the kind of slider value (``""`` for a number), else ``None``.
+
+    Only a newer value of the same kind makes an older one obsolete:
+    ``setBrightness/50`` does not replace the colour in ``hsv(0,100,100)``.
+    """
+    match = _SLIDER_VALUE.fullmatch(value)
+    return None if match is None else match[1] or ""
+
+
 def parse_loxone_url(url: str) -> tuple[str, str]:
     """Parse a Loxone URL into ``(scheme, host[:port][/path])``.
 
@@ -375,6 +392,11 @@ class MessageForQueue:
     # request cannot be sent, no reply will come, so the command is
     # dropped with it (``_send_queued``).
     secured: "SecuredCommand | None" = None
+    # Target of a command to a control: "{uuid}", or "{uuid}/{part}" for a
+    # part of it such as one circuit (``AI1``) of a LightControllerV2.
+    address: str | None = None
+    # True once ``_send_paced`` has started to send it.
+    sending: bool = False
 
 
 @dataclass
@@ -747,6 +769,11 @@ class LoxoneBaseConnection:
         self._message_queue: asyncio.Queue[MessageForQueue] = asyncio.Queue(
             maxsize=1000
         )
+        # Commands waiting for their turn, per control (``_send_paced``).
+        # A control has an entry only while its commands are being paced.
+        self._paced_commands: dict[str, deque[MessageForQueue]] = {}
+        # The paced command of each control whose reply is awaited.
+        self._reply_waiters: dict[str, tuple[str, asyncio.Future[None]]] = {}
         # FIFO of pending secure commands awaiting the Miniserver's
         # ``getvisusalt`` response. Was previously an
         # ``asyncio.Queue(maxsize=1)`` of coroutines; the new
@@ -1538,6 +1565,150 @@ class LoxoneBaseConnection:
         except Exception:
             self._forget_secured_command(msg.secured)
             raise
+
+    def _dispatch_queued(self, msg: MessageForQueue) -> None:
+        """Start sending one queued message without waiting for it.
+
+        The Miniserver keeps only some of the commands that reach several
+        circuits of one LightControllerV2 at the same moment. Commands to
+        parts of one control are therefore sent one after the other
+        (``_send_paced``), by one task per control. While that task runs,
+        every other command to the same control queues behind it, so none
+        overtakes an earlier one. All other commands are sent at once.
+        """
+        if msg.address is not None:
+            control, _, part = msg.address.partition("/")
+            waiting = self._paced_commands.get(control)
+            if waiting is not None:
+                if not self._replace_waiting(waiting, msg):
+                    waiting.append(msg)
+                return
+            if part:
+                self._paced_commands[control] = waiting = deque([msg])
+                self._spawn_task(
+                    self._send_paced(control, waiting),
+                    name="loxone.send-paced",
+                )
+                return
+        self._spawn_task(self._send_queued(msg), name="loxone.send-queued")
+
+    @staticmethod
+    def _replace_waiting(
+        waiting: deque[MessageForQueue], msg: MessageForQueue
+    ) -> bool:
+        """Put a slider value in the place of an older one still waiting.
+
+        Like Loxone's web interface, so that the values of a moving slider
+        do not pile up. Returns False if ``msg`` has to be appended. A value
+        never moves ahead of a command that can affect the same circuit:
+        one to the whole control, to ``masterValue`` or ``masterColor``, or
+        another kind of command to the circuit itself.
+        """
+
+        def parts(message: MessageForQueue) -> tuple[str, str | None]:
+            address = message.address or ""
+            value = message.command.partition(f"{address}/")[2]
+            return address.partition("/")[2], _slider_kind(value)
+
+        part, kind = parts(msg)
+        if not part or kind is None:
+            return False
+        for index in range(len(waiting) - 1, -1, -1):
+            if waiting[index].sending:
+                return False
+            other_part, other_kind = parts(waiting[index])
+            if other_part == part:
+                if other_kind != kind:
+                    return False
+                waiting[index] = msg
+                return True
+            if not other_part or "master" in (other_part[:6], part[:6]):
+                return False
+        return False
+
+    async def _send_paced(
+        self, control: str, waiting: deque[MessageForQueue]
+    ) -> None:
+        """Send the commands of one control one after the other.
+
+        Like Loxone's web interface, sends the next command
+        ``CONTROL_COMMAND_GAP`` after the reply to the previous one. Without
+        a reply it goes on after ``CONTROL_REPLY_TIMEOUT``. Also waits after
+        the last command, so that one arriving meanwhile is paced too.
+        """
+        loop = asyncio.get_running_loop()
+        while waiting:
+            msg = waiting[0]
+            msg.sending = True
+            # Registered before the send, so that no reply is missed.
+            waiter = (msg.command, loop.create_future())
+            self._reply_waiters[control] = waiter
+            try:
+                try:
+                    await self._send_queued(msg)
+                finally:
+                    # Removed only after the send, so ``close()`` waits for
+                    # it. Empty if the commands were discarded meanwhile.
+                    if waiting:
+                        waiting.popleft()
+                sent = loop.time()
+                async with asyncio.timeout(CONTROL_REPLY_TIMEOUT):
+                    await waiter[1]
+                _LOGGER.debug(
+                    "Paced command to %s: reply after %.0f ms",
+                    msg.address,
+                    (loop.time() - sent) * 1000,
+                )
+            except TimeoutError:
+                _LOGGER.debug(
+                    "Paced command to %s: no reply within %.0f ms",
+                    msg.address,
+                    CONTROL_REPLY_TIMEOUT * 1000,
+                )
+            except Exception as e:
+                # One failed command must not take the others with it.
+                _LOGGER.warning("Sending a command to %s failed: %s", control, e)
+            finally:
+                if self._reply_waiters.get(control) is waiter:
+                    del self._reply_waiters[control]
+            await asyncio.sleep(CONTROL_COMMAND_GAP)
+        if self._paced_commands.get(control) is waiting:
+            del self._paced_commands[control]
+
+    def _release_paced_command(self, reply_to: str | bytes) -> None:
+        """Report the reply to ``reply_to`` to a waiting ``_send_paced``.
+
+        ``reply_to`` is the decrypted ``control`` of the reply. The whole
+        command must match: the late reply to an earlier command of the same
+        control must not release the next one.
+        """
+        if isinstance(reply_to, bytes):
+            reply_to = reply_to.decode("utf-8", errors="replace")
+        # The command can follow a salt prefix; "jdev" may come back as "dev".
+        _, found, path = reply_to.partition("dev/sps/io/")
+        if not found:
+            return
+        waiter = self._reply_waiters.get(path.partition("/")[0])
+        if waiter is None or waiter[1].done():
+            return
+        if waiter[0].partition("dev/sps/io/")[2] == path:
+            waiter[1].set_result(None)
+        else:
+            _LOGGER.debug("Reply to another command than the paced one: %s", path)
+
+    def _discard_paced_commands(self) -> int:
+        """Drop all commands waiting in ``_paced_commands``; return the number."""
+        dropped = sum(len(waiting) for waiting in self._paced_commands.values())
+        for waiting in self._paced_commands.values():
+            waiting.clear()
+        self._paced_commands.clear()
+        return dropped
+
+    async def _wait_for_queued_messages(self) -> None:
+        """Wait until the queue and the paced commands are sent."""
+        await self._message_queue.join()
+        while any(self._paced_commands.values()):
+            await asyncio.sleep(0.01)
 
     def _forget_secured_command(self, cmd: SecuredCommand) -> None:
         """Remove exactly ``cmd`` from the queue, if it is still there.
@@ -2377,6 +2548,7 @@ class LoxoneConnection(LoxoneBaseConnection):
                 break
             self._message_queue.task_done()
             dropped += 1
+        dropped += self._discard_paced_commands()
         dropped_secured = len(self._secured_queue)
         self._secured_queue.clear()
         if dropped or dropped_secured:
@@ -2409,7 +2581,9 @@ class LoxoneConnection(LoxoneBaseConnection):
 
         Keep this fire-and-forget scheduling behavior under load
         testing before changing it: blocking the queue consumer
-        on each send can let the message backlog grow.
+        on each send can let the message backlog grow. Commands that
+        need a gap between them wait in their own task
+        (``_dispatch_queued``), never here.
         """
         _LOGGER.debug("Message processing task started")
 
@@ -2422,17 +2596,12 @@ class LoxoneConnection(LoxoneBaseConnection):
                     # loop right after a wake-up.
                     await asyncio.sleep(0)
                     try:
-                        # ``_spawn_task`` is a thin wrapper
-                        # around ``asyncio.create_task`` that
-                        # adds a done callback so unhandled
-                        # exceptions are logged at WARNING
-                        # instead of being silently swallowed.
-                        # The throughput characteristics are
-                        # identical to a bare ``create_task``.
-                        self._spawn_task(
-                            self._send_queued(msg),
-                            name="loxone.send-queued",
-                        )
+                        # Spawns the send via ``_spawn_task``, a
+                        # thin wrapper around
+                        # ``asyncio.create_task`` that logs
+                        # unhandled exceptions at WARNING
+                        # instead of swallowing them silently.
+                        self._dispatch_queued(msg)
                         # Yield so the spawned send task gets
                         # a chance to start before the next
                         # ``get()`` call.
@@ -3264,6 +3433,9 @@ class LoxoneConnection(LoxoneBaseConnection):
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        # As in ``close()``: an entry whose task is gone would hold back
+        # every later command to that control.
+        self._discard_paced_commands()
         self._pending_task = []
         connection, self.connection = self.connection, None
         if connection is not None:
@@ -3457,11 +3629,15 @@ class LoxoneConnection(LoxoneBaseConnection):
         # the socket is still open; on a dead connection nothing can be
         # sent and waiting only delays the teardown.
         if self._message_queue and self.is_connected:
-            queue_size = self._message_queue.qsize()
+            queue_size = self._message_queue.qsize() + sum(
+                len(waiting) for waiting in self._paced_commands.values()
+            )
             if queue_size > 0:
                 _LOGGER.debug(f"Waiting for {queue_size} messages to be processed...")
                 try:
-                    await asyncio.wait_for(self._message_queue.join(), timeout=5.0)
+                    await asyncio.wait_for(
+                        self._wait_for_queued_messages(), timeout=5.0
+                    )
                     _LOGGER.debug("All messages processed")
                 except asyncio.TimeoutError:
                     _LOGGER.warning(
@@ -3512,6 +3688,11 @@ class LoxoneConnection(LoxoneBaseConnection):
             except asyncio.TimeoutError:
                 _LOGGER.debug("Background tasks did not cancel within 2s")
             self._tasks.clear()
+        # Their tasks are gone; a leftover entry would hold back every later
+        # command to that control after a reconnect.
+        dropped = self._discard_paced_commands()
+        if dropped:
+            _LOGGER.debug("Dropped %d paced command(s)", dropped)
 
         # Close websocket connection if present
         if self.connection:
@@ -3681,7 +3862,7 @@ class LoxoneConnection(LoxoneBaseConnection):
             try:
                 # Use put_nowait with QueueFull exception handling for backpressure
                 self._message_queue.put_nowait(
-                    MessageForQueue(command=command, flag=True)
+                    MessageForQueue(command=command, flag=True, address=device_uuid)
                 )
             except asyncio.QueueFull:
                 _LOGGER.error(
@@ -3974,6 +4155,13 @@ class LoxoneConnection(LoxoneBaseConnection):
                 except Exception as e:
                     _LOGGER.error(f"Failed to decrypt control message: {e}")
                     return
+
+            if (
+                self._reply_waiters
+                and isinstance(mess_obj, TextMessage)
+                and mess_obj.control
+            ):
+                self._release_paced_command(mess_obj.control)
 
             # Handle key exchange
             if isinstance(mess_obj, TextMessage) and "keyexchange" in mess_obj.message:
