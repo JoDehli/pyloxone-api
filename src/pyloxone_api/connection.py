@@ -48,6 +48,7 @@ from .const import (AES_KEY_SIZE, CMD_AUTH_WITH_TOKEN, CMD_CHECK_TOKEN, CMD_CONT
                     LLRSP_UNAUTHORISED_CODES, TWO_STEP_CODE_NAMES, TWO_STEP_METHOD_TOTP,
                     TWO_STEP_MIN_VERSION,
                     CMD_GET_STRUCTURE_FILE, CMD_GET_STRUCTURE_VERSION,
+                    CMD_CONTROL_COMMAND, CONTROL_COMMAND_GAP,
                     MAX_RECONNECT_DELAY, MAX_REFRESH_DELAY,
                     MAX_WEBSOCKET_MESSAGE_SIZE, MESSAGE_HEADER_SIZE,
                     TOKEN_MIN_REMAINING_SECONDS,
@@ -311,6 +312,19 @@ def _command_path_for_log(command: str) -> str:
     parts = command.split("/")
     path = "/".join(parts[:keep])
     return f"{path}/…" if len(parts) > keep else path
+
+
+def _control_of_command(command: str) -> tuple[str, bool] | None:
+    """Return the control a ``jdev/sps/io`` command goes to, or ``None``.
+
+    The second value is True for the form ``{uuid}/{part}/{value}``, which
+    addresses a part of the control, such as one circuit (``AI1``) of a
+    LightControllerV2. All parts share the uuid before the first slash.
+    """
+    if not command.startswith(CMD_CONTROL_COMMAND):
+        return None
+    control, _, rest = command[len(CMD_CONTROL_COMMAND):].partition("/")
+    return control, "/" in rest
 
 
 def parse_loxone_url(url: str) -> tuple[str, str]:
@@ -747,6 +761,9 @@ class LoxoneBaseConnection:
         self._message_queue: asyncio.Queue[MessageForQueue] = asyncio.Queue(
             maxsize=1000
         )
+        # Commands waiting for their turn, per control (``_send_paced``).
+        # A control has an entry only while its commands are being paced.
+        self._paced_commands: dict[str, deque[MessageForQueue]] = {}
         # FIFO of pending secure commands awaiting the Miniserver's
         # ``getvisusalt`` response. Was previously an
         # ``asyncio.Queue(maxsize=1)`` of coroutines; the new
@@ -1538,6 +1555,69 @@ class LoxoneBaseConnection:
         except Exception:
             self._forget_secured_command(msg.secured)
             raise
+
+    def _dispatch_queued(self, msg: MessageForQueue) -> None:
+        """Start sending one queued message without waiting for it.
+
+        The Miniserver keeps only some of the commands that reach several
+        circuits of one LightControllerV2 at the same moment. Commands to
+        parts of one control are therefore sent in order with
+        ``CONTROL_COMMAND_GAP`` between them, by one task per control.
+        While that task runs, every other command to the same control
+        queues behind it, so none overtakes an earlier one. All other
+        commands are sent at once.
+        """
+        target = _control_of_command(msg.command)
+        if target is not None:
+            control, is_part = target
+            waiting = self._paced_commands.get(control)
+            if waiting is not None:
+                waiting.append(msg)
+                return
+            if is_part:
+                self._paced_commands[control] = waiting = deque([msg])
+                self._spawn_task(
+                    self._send_paced(control, waiting),
+                    name="loxone.send-paced",
+                )
+                return
+        self._spawn_task(self._send_queued(msg), name="loxone.send-queued")
+
+    async def _send_paced(
+        self, control: str, waiting: deque[MessageForQueue]
+    ) -> None:
+        """Send the commands of one control, ``CONTROL_COMMAND_GAP`` apart.
+
+        Also waits after the last command, so that one arriving within the
+        gap still finds the entry and is paced.
+        """
+        while waiting:
+            try:
+                await self._send_queued(waiting[0])
+            except Exception as e:
+                # One failed command must not take the others with it.
+                _LOGGER.warning("Sending a command to %s failed: %s", control, e)
+            # Removed only after the send, so ``close()`` waits for it.
+            # Empty if the commands were discarded in the meantime.
+            if waiting:
+                waiting.popleft()
+            await asyncio.sleep(CONTROL_COMMAND_GAP)
+        if self._paced_commands.get(control) is waiting:
+            del self._paced_commands[control]
+
+    def _discard_paced_commands(self) -> int:
+        """Drop all commands waiting in ``_paced_commands``; return the number."""
+        dropped = sum(len(waiting) for waiting in self._paced_commands.values())
+        for waiting in self._paced_commands.values():
+            waiting.clear()
+        self._paced_commands.clear()
+        return dropped
+
+    async def _wait_for_queued_messages(self) -> None:
+        """Wait until the queue and the paced commands are sent."""
+        await self._message_queue.join()
+        while any(self._paced_commands.values()):
+            await asyncio.sleep(0.01)
 
     def _forget_secured_command(self, cmd: SecuredCommand) -> None:
         """Remove exactly ``cmd`` from the queue, if it is still there.
@@ -2377,6 +2457,7 @@ class LoxoneConnection(LoxoneBaseConnection):
                 break
             self._message_queue.task_done()
             dropped += 1
+        dropped += self._discard_paced_commands()
         dropped_secured = len(self._secured_queue)
         self._secured_queue.clear()
         if dropped or dropped_secured:
@@ -2409,7 +2490,9 @@ class LoxoneConnection(LoxoneBaseConnection):
 
         Keep this fire-and-forget scheduling behavior under load
         testing before changing it: blocking the queue consumer
-        on each send can let the message backlog grow.
+        on each send can let the message backlog grow. Commands that
+        need a gap between them wait in their own task
+        (``_dispatch_queued``), never here.
         """
         _LOGGER.debug("Message processing task started")
 
@@ -2422,17 +2505,12 @@ class LoxoneConnection(LoxoneBaseConnection):
                     # loop right after a wake-up.
                     await asyncio.sleep(0)
                     try:
-                        # ``_spawn_task`` is a thin wrapper
-                        # around ``asyncio.create_task`` that
-                        # adds a done callback so unhandled
-                        # exceptions are logged at WARNING
-                        # instead of being silently swallowed.
-                        # The throughput characteristics are
-                        # identical to a bare ``create_task``.
-                        self._spawn_task(
-                            self._send_queued(msg),
-                            name="loxone.send-queued",
-                        )
+                        # Spawns the send via ``_spawn_task``, a
+                        # thin wrapper around
+                        # ``asyncio.create_task`` that logs
+                        # unhandled exceptions at WARNING
+                        # instead of swallowing them silently.
+                        self._dispatch_queued(msg)
                         # Yield so the spawned send task gets
                         # a chance to start before the next
                         # ``get()`` call.
@@ -3457,11 +3535,15 @@ class LoxoneConnection(LoxoneBaseConnection):
         # the socket is still open; on a dead connection nothing can be
         # sent and waiting only delays the teardown.
         if self._message_queue and self.is_connected:
-            queue_size = self._message_queue.qsize()
+            queue_size = self._message_queue.qsize() + sum(
+                len(waiting) for waiting in self._paced_commands.values()
+            )
             if queue_size > 0:
                 _LOGGER.debug(f"Waiting for {queue_size} messages to be processed...")
                 try:
-                    await asyncio.wait_for(self._message_queue.join(), timeout=5.0)
+                    await asyncio.wait_for(
+                        self._wait_for_queued_messages(), timeout=5.0
+                    )
                     _LOGGER.debug("All messages processed")
                 except asyncio.TimeoutError:
                     _LOGGER.warning(
@@ -3512,6 +3594,11 @@ class LoxoneConnection(LoxoneBaseConnection):
             except asyncio.TimeoutError:
                 _LOGGER.debug("Background tasks did not cancel within 2s")
             self._tasks.clear()
+        # Their tasks are gone; a leftover entry would hold back every later
+        # command to that control after a reconnect.
+        dropped = self._discard_paced_commands()
+        if dropped:
+            _LOGGER.debug("Dropped %d paced command(s)", dropped)
 
         # Close websocket connection if present
         if self.connection:

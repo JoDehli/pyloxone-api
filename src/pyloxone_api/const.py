@@ -87,6 +87,14 @@ CMD_GET_STRUCTURE_VERSION: Final = "jdev/sps/LoxAPPversion3"
 # Seconds to wait for it. Without a reply the file is downloaded.
 STRUCTURE_VERSION_TIMEOUT: Final = 10
 
+# Command to a control: "{uuid}/{value}" or, for a part of it such as a
+# circuit of a LightControllerV2, "{uuid}/{part}/{value}".
+CMD_CONTROL_COMMAND: Final = "jdev/sps/io/"
+# Seconds between two commands to parts of the same control. A
+# LightControllerV2 keeps only some of the commands that reach several of its
+# circuits at the same moment. With 0.25 s none was lost on a device.
+CONTROL_COMMAND_GAP: Final = 0.25
+
 # Activity log of a control ("jdev/sps/io/<uuid>/gethistory"). Like the
 # structure file, the reply is a bare JSON document: a list of entries.
 CMD_CONTROL_HISTORY: Final = "jdev/sps/io/{}/gethistory"
