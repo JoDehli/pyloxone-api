@@ -87,13 +87,14 @@ CMD_GET_STRUCTURE_VERSION: Final = "jdev/sps/LoxAPPversion3"
 # Seconds to wait for it. Without a reply the file is downloaded.
 STRUCTURE_VERSION_TIMEOUT: Final = 10
 
-# Command to a control: "{uuid}/{value}" or, for a part of it such as a
-# circuit of a LightControllerV2, "{uuid}/{part}/{value}".
-CMD_CONTROL_COMMAND: Final = "jdev/sps/io/"
-# Seconds between two commands to parts of the same control. A
-# LightControllerV2 keeps only some of the commands that reach several of its
-# circuits at the same moment. With 0.25 s none was lost on a device.
-CONTROL_COMMAND_GAP: Final = 0.25
+# Commands to parts of one control, such as the circuits of a
+# LightControllerV2, are sent one after the other: the controller keeps only
+# some of those that arrive at the same moment. As in Loxone's web interface
+# the next one follows this many seconds after the reply to the previous one.
+CONTROL_COMMAND_GAP: Final = 0.02
+# Seconds to wait for that reply before sending the next command anyway. With
+# a fixed gap of 0.25 s no command was lost on a device.
+CONTROL_REPLY_TIMEOUT: Final = 0.25
 
 # Activity log of a control ("jdev/sps/io/<uuid>/gethistory"). Like the
 # structure file, the reply is a bare JSON document: a list of entries.
